@@ -76,8 +76,13 @@
       /* Password box: no fill, outlined in the theme's ink like the Unlock button next to it */
       #settingsLockBar input {
         background: transparent; border: 1px solid currentColor; border-radius: 0.4rem;
-        width: 9rem; min-width: 0; flex: 1 1 7rem; padding: 0.15rem 0.6rem; font-size: 12px;
+        width: auto; min-width: 0; flex: 1 1 auto; padding: 0.15rem 0.6rem; font-size: 12px;
       }
+      /* Lock bar: icon + message stay together on the left, controls sit on the same row at the right */
+      #settingsLockBar .lock-msg { display: flex; align-items: baseline; gap: 0.5rem; flex: 1 1 auto; min-width: 0; line-height: 1.35; }
+      #settingsLockBar .lock-msg i { width: 1em; text-align: center; flex-shrink: 0; }
+      #settingsLockBar .lock-msg.short { flex: 0 0 auto; }
+      #settingsLockBar form { display: flex; align-items: center; gap: 0.5rem; flex: 1 1 auto; min-width: 0; max-width: 18rem; margin-left: auto; }
       #settingsLockBar input::placeholder { color: currentColor; opacity: 0.6; }
       #settingsLockBar input:focus { outline: 2px solid currentColor; outline-offset: 1px; }
       .set-ctl option { color: #111; }
@@ -1492,7 +1497,7 @@
           <i id="settingsChevron" class="fas fa-chevron-down ml-auto text-gray-400 transition-transform"></i>
         </button>
         <div id="settingsBody" class="hidden mt-3 space-y-4">
-          <div id="settingsLockBar" class="flex flex-wrap items-center gap-2 text-xs"></div>
+          <div id="settingsLockBar" class="flex items-center gap-3 text-xs"></div>
           <div id="settingsMsg" class="hidden text-xs"></div>
           <div id="settingsGroups" class="grid grid-cols-1 lg:grid-cols-2 gap-x-8 gap-y-4"></div>
           <div id="settingsFoot" class="text-[11px] text-gray-500"></div>
@@ -2755,21 +2760,22 @@
         }
         const unlocked = v.available && v.authenticated && settingsSameOrigin;
         // Lock bar
+        const lockMsg = (icon, html, cls = "") => `<span class="lock-msg ${cls}"><i class="fas ${icon}"></i><span>${html}</span></span>`;
         if (!v.available) {
-          bar.innerHTML = `<i class="fas fa-info-circle"></i><span>${esc(v.reason)}</span>`;
+          bar.innerHTML = lockMsg("fa-info-circle", esc(v.reason));
         } else if (!settingsSameOrigin) {
-          bar.innerHTML = '<i class="fas fa-lock"></i><span>To change settings, open the dashboard from the server itself (port 8080).</span>';
+          bar.innerHTML = lockMsg("fa-lock", "To change settings, open the dashboard from the server itself (port 8080).");
         } else if (!v.passwordSet) {
-          bar.innerHTML = '<i class="fas fa-lock"></i><span>Changes are locked: no password is set yet. On the server run <code>python inverter_server.py --set-password</code>, then restart it.</span>';
+          bar.innerHTML = lockMsg("fa-lock", "Changes are locked: no password is set yet. On the server run <code>python inverter_server.py --set-password</code>, then restart it.");
         } else if (!v.authenticated) {
-          bar.innerHTML = `<i class="fas fa-lock"></i><span>Locked</span>
-            <form id="settingsLogin" class="flex items-center gap-2 ml-auto max-w-full">
+          bar.innerHTML = `${lockMsg("fa-lock", "Locked", "short")}
+            <form id="settingsLogin">
               <input id="settingsPw" type="password" autocomplete="current-password" placeholder="Password" aria-label="Settings password">
               <button class="set-btn shrink-0" type="submit"><i class="fas fa-unlock mr-1"></i>Unlock</button>
             </form>`;
         } else {
-          bar.innerHTML = `<i class="fas fa-lock-open"></i><span>Unlocked · changes go straight to the inverter</span>
-            <button id="settingsLogout" class="set-btn ml-auto" type="button"><i class="fas fa-lock mr-1"></i>Lock</button>`;
+          bar.innerHTML = `${lockMsg("fa-lock-open", "Unlocked · changes go straight to the inverter")}
+            <button id="settingsLogout" class="set-btn shrink-0" type="button"><i class="fas fa-lock mr-1"></i>Lock</button>`;
         }
         // Rows, by group
         groups.innerHTML = !vals

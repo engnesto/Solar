@@ -24,6 +24,15 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 import serial
 
+# Errors that mean "the adapter went away": reopen the port. On Linux a dropped USB adapter
+# can raise termios.error (e.g. errno 5 from tcflush), which is NOT an OSError subclass.
+SERIAL_ERRORS = (serial.SerialException, OSError)
+try:
+    import termios
+    SERIAL_ERRORS += (termios.error,)
+except ImportError:  # Windows
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Logs live outside the project folder so editor live-reload doesn't refresh the page
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PowerGray", "logs")
@@ -748,8 +757,12 @@ class Inverter:
                         while self.pending:
                             self.run_job(ser, self.pending.pop(0))
                         time.sleep(self.interval)
-            except (serial.SerialException, OSError) as e:
-                # OSError: a yanked adapter can surface as a raw Windows/Linux I/O error
+            except Exception as e:
+                # Never let the poll thread die: the web server would keep running with frozen data.
+                # SERIAL_ERRORS = adapter gone (expected); anything else is a bug, so log the traceback.
+                if not isinstance(e, SERIAL_ERRORS):
+                    import traceback
+                    traceback.print_exc()
                 if self.last_error != str(e):
                     print("serial error:", e)  # print once, not every retry
                 self.last_error = str(e)

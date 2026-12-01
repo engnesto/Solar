@@ -43,8 +43,9 @@ LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), 
 BUCKET_S = 30
 BAND_KEYS = ("pvPower", "loadPower", "batteryPower", "batteryVoltage")
 AVG_KEYS = ("gridPower", "solarToLoad", "batteryToLoad", "gridToLoad", "apparentPower")
-# Every raw reading since local midnight stays in memory (not on disk) for the Live chart:
-# ~17k readings a day at ~5 s. Lost on restart; the 30 s candles on disk are not.
+# Every raw reading since local midnight is kept in memory for the Live chart (~17k a day at ~5 s),
+# and appended to <day>-raw.csv each time a candle closes (~1.5 MB a day), so it survives restarts
+# and past days can be viewed reading by reading too.
 RECENT_MAX = 40000
 RECENT_KEYS = ("timestamp", "pvPower", "loadPower", "batteryPower", "batteryVoltage",
                "gridPower", "solarToLoad", "batteryToLoad", "gridToLoad")
@@ -114,6 +115,35 @@ def upgrade_csv(path):
         os.replace(tmp, path)
     except OSError as e:
         print(f"Could not upgrade log {path}: {e} (continuing)")
+
+
+def raw_log_path(day):
+    """Every raw reading of one day, next to its candle file: <YYYY-MM-DD>-raw.csv."""
+    return day_log_path(day)[:-4] + "-raw.csv"
+
+
+def read_raw(date_str):
+    """One day's raw readings, compact: {"keys": [...], "rows": [[...], ...]}."""
+    rows = []
+    try:
+        with open(raw_log_path(date_str), newline="") as fh:
+            r = csv.reader(fh)
+            keys = next(r, None)
+            if keys != list(RECENT_KEYS):
+                return {"keys": list(RECENT_KEYS), "rows": []}
+            for row in r:
+                if len(row) != len(keys):
+                    continue  # half-written line (power cut)
+                out = [row[0]]
+                for v in row[1:]:
+                    try:
+                        out.append(float(v))
+                    except ValueError:
+                        out.append(None)
+                rows.append(out)
+    except OSError:
+        pass
+    return {"keys": list(RECENT_KEYS), "rows": rows}
 
 
 def day_log_path(day):
@@ -805,6 +835,7 @@ class Inverter:
                                     row = aggregate(self.bucket)
                                     self.history.append(row)
                                     self.log_csv(row)
+                                    self.log_raw(self.bucket)
                                     self.bucket = []
                                 if not self.bucket:
                                     self.bucket_end = (now // BUCKET_S + 1) * BUCKET_S
@@ -924,6 +955,21 @@ class Inverter:
             if new:
                 w.writeheader()
             w.writerow(m)
+
+    def log_raw(self, readings):
+        """Append a closed candle's raw readings to that day's -raw.csv."""
+        day = str(readings[0].get("timestamp", ""))[:10] or datetime.now()
+        path = raw_log_path(day)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            new = not os.path.exists(path)
+            with open(path, "a", newline="") as fh:
+                w = csv.writer(fh)
+                if new:
+                    w.writerow(RECENT_KEYS)
+                w.writerows([m.get(k) for k in RECENT_KEYS] for m in readings)
+        except OSError as e:
+            print(f"Could not write raw log {path}: {e} (continuing)")
 
     def status(self):
         with self.lock:
@@ -1204,10 +1250,17 @@ def make_handler(inv: Inverter, auth: Auth):
                 with inv.lock:
                     return self._json(list(inv.history))
             if p == "/api/recent":
-                # Today's raw readings (memory only), for the Live chart. Compact: one list per reading.
+                # Today's raw readings, for the Live chart. Compact: one list per reading.
                 with inv.lock:
                     rows = [r for _, r in inv.recent]
                 return self._json({"keys": list(RECENT_KEYS), "rows": rows})
+            if p == "/api/dayraw":
+                # One past day's raw readings, e.g. /api/dayraw?date=2026-11-25 (same format as /api/recent)
+                from urllib.parse import parse_qs, urlparse
+                date = parse_qs(urlparse(self.path).query).get("date", [""])[0]
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                    return self._json({"error": "date must be YYYY-MM-DD"})
+                return self._json(read_raw(date))
             if p == "/api/raw":
                 return self._json({"last": inv.last_raw, "log": list(inv.raw_log)})
             if p == "/api/stream":
@@ -1320,7 +1373,13 @@ def day_rows(date_str):
 
 
 def load_today_history(inv: Inverter):
-    inv.history.extend(day_rows(f"{datetime.now():%Y-%m-%d}"))
+    today = f"{datetime.now():%Y-%m-%d}"
+    inv.history.extend(day_rows(today))
+    for row in read_raw(today)["rows"]:  # Live chart picks up where it left off
+        try:
+            inv.recent.append((datetime.fromisoformat(row[0]).timestamp(), row))
+        except (TypeError, ValueError):
+            pass
 
 
 if __name__ == "__main__":

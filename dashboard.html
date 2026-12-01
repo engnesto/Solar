@@ -1549,7 +1549,7 @@
           <div id="chartLegend" class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-300"></div>
           <!-- Candle size, like a trading chart: the line is the average, the shaded band the low–high -->
           <div id="tfBar" class="flex gap-1 bg-gray-800/50 rounded-lg p-1" role="group" aria-label="Chart timeframe">
-            <button data-tf="live" class="tf-btn" title="Every single reading today (about one every 5 s)">Live</button>
+            <button data-tf="live" class="tf-btn" title="Every single reading (about one every 5 s)">Live</button>
             <button data-tf="1" class="tf-btn">1m</button>
             <button data-tf="5" class="tf-btn">5m</button>
             <button data-tf="15" class="tf-btn">15m</button>
@@ -2049,7 +2049,19 @@
         recentPoints.push({ ...m, ts, h: t.getHours() + t.getMinutes() / 60 + t.getSeconds() / 3600 });
         return true;
       }
-      const isLiveTf = () => currentTf === "live" && currentTimeRange === "today";
+      const isLiveTf = () =>
+        currentTf === "live" && (currentTimeRange === "today" || (currentTimeRange === "day" && !!pickedDay?.raw?.length));
+      // Raw rows from the server ({ keys, rows }) -> points like recentPoints
+      function rawPoints(r) {
+        const out = [];
+        (r?.rows || []).forEach((row) => {
+          const m = Object.fromEntries(r.keys.map((k, i) => [k, row[i]]));
+          const t = new Date(m.timestamp), ts = t.getTime();
+          if (Number.isFinite(ts) && (!out.length || ts > out[out.length - 1].ts))
+            out.push({ ...m, ts, h: t.getHours() + t.getMinutes() / 60 + t.getSeconds() / 3600 });
+        });
+        return out;
+      }
       const tfMinutes = () => (currentTf === "live" ? 15 : +currentTf || 15);
 
       const hexA = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, "0");
@@ -2264,7 +2276,8 @@
         document.getElementById("chartNowBtn").classList.toggle("hidden", view.follow);
       }
       function chartPoints() {
-        return isLiveTf() ? recentPoints : currentTimeRange === "week" ? [] : todayPoints();
+        if (isLiveTf()) return currentTimeRange === "day" ? pickedDay.raw : recentPoints;
+        return currentTimeRange === "week" ? [] : todayPoints();
       }
       function visiblePoints(pts) {
         if (!zoomable()) return pts;
@@ -2497,10 +2510,11 @@
       function renderTfBar() {
         const bar = document.getElementById("tfBar");
         bar.classList.toggle("hidden", currentTimeRange === "week");
-        const shown = currentTf === "live" && currentTimeRange !== "today" ? "15" : currentTf;
+        const liveOk = currentTimeRange === "today" || !!pickedDay?.raw?.length; // older days: candles only
+        const shown = currentTf === "live" && !liveOk ? "15" : currentTf;
         bar.querySelectorAll(".tf-btn").forEach((b) => {
           b.classList.toggle("active-tab", b.dataset.tf === shown);
-          b.classList.toggle("hidden", b.dataset.tf === "live" && currentTimeRange !== "today"); // past days: logs only
+          b.classList.toggle("hidden", b.dataset.tf === "live" && !liveOk);
         });
       }
 
@@ -2721,8 +2735,7 @@
         } catch (e) {}
         recentPoints = [];
         try {
-          const r = await (await fetch(API + "/api/recent", { cache: "no-store" })).json();
-          r.rows.forEach((row) => pushRecent(Object.fromEntries(r.keys.map((k, i) => [k, row[i]]))));
+          recentPoints = rawPoints(await (await fetch(API + "/api/recent", { cache: "no-store" })).json());
         } catch (e) {} // older server without /api/recent: Live fills up from the stream
         isSerialConnected = true;
         renderChart();
@@ -3149,10 +3162,13 @@
           setTimeRange("today");
         } else {
           try {
-            const rows = await (await fetch(API + "/api/day?date=" + date, { cache: "no-store" })).json();
-            pickedDay = { date, label, points: Array.isArray(rows) ? rows.map(toHistoryPoint) : [] };
+            const [rows, raw] = await Promise.all([
+              fetch(API + "/api/day?date=" + date, { cache: "no-store" }).then((r) => r.json()),
+              fetch(API + "/api/dayraw?date=" + date, { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+            ]);
+            pickedDay = { date, label, points: Array.isArray(rows) ? rows.map(toHistoryPoint) : [], raw: rawPoints(raw) };
           } catch (e) {
-            pickedDay = { date, label, points: [] };
+            pickedDay = { date, label, points: [], raw: [] };
           }
           document.getElementById("trendDayBtn").textContent = label.split(" ").slice(0, 2).join(" ");
           setTimeRange("day");

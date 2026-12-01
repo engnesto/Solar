@@ -316,6 +316,12 @@
       html[data-theme="light"] .chart-tab.active-tab { background: #a7f3d0; color: #065f46; }
       html[data-theme^="eco"] .chart-tab { color: var(--ink); }
       html[data-theme^="eco"] .chart-tab.active-tab { background: var(--ink); color: var(--lcd); }
+      .tf-btn { padding: 0.2rem 0.55rem; font-size: 0.7rem; border-radius: 0.375rem; color: #9ca3af; font-variant-numeric: tabular-nums; }
+      .tf-btn.active-tab { background: rgba(6, 95, 70, 0.4); color: #a7f3d0; font-weight: 600; }
+      html[data-theme="light"] .tf-btn { color: #6b7280; }
+      html[data-theme="light"] .tf-btn.active-tab { background: #a7f3d0; color: #065f46; }
+      html[data-theme^="eco"] .tf-btn { color: var(--ink); }
+      html[data-theme^="eco"] .tf-btn.active-tab { background: var(--ink); color: var(--lcd); }
       /* legend: a short sample of each line (solid / dashed / dotted), wraps on small screens */
       .lg-item { display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap; }
 
@@ -1541,9 +1547,19 @@
             <i class="fas fa-car-battery mr-1 hidden sm:inline"></i>Battery &amp; Grid
           </button>
         </div>
-        <div id="chartLegend" class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-300"></div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div id="chartLegend" class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-300"></div>
+          <!-- Candle size, like a trading chart: the line is the average, the shaded band the low–high -->
+          <div id="tfBar" class="flex gap-1 bg-gray-800/50 rounded-lg p-1" role="group" aria-label="Chart timeframe">
+            <button data-tf="live" class="tf-btn" title="Every reading of the last 15 minutes">Live</button>
+            <button data-tf="1" class="tf-btn">1m</button>
+            <button data-tf="5" class="tf-btn">5m</button>
+            <button data-tf="15" class="tf-btn">15m</button>
+            <button data-tf="60" class="tf-btn">1h</button>
+          </div>
+        </div>
         <div id="chartPeak" class="hidden flex flex-wrap gap-2 -mt-1"
-             title="Highest single reading today (the lines are 15-minute averages)"></div>
+             title="Highest single reading (the lines are averages; the shaded band shows each period's low–high)"></div>
         <div class="relative">
           <!-- Today view needs room for 24 hourly labels: on narrow screens it scrolls sideways,
                and the W scale is pinned over the right edge (#chartYAxis) so it stays readable -->
@@ -1666,6 +1682,10 @@
             gridToLoad: Math.round(gridToL),
             batterySoc: 50 + Math.sin(hour / 6) * 25,
             batteryVoltage: 48 + Math.sin(hour / 6) * 4,
+            // low/high within the period, as the server logs them (a kettle now and then)
+            pvPowerMin: Math.round(solarVal * 0.8), pvPowerMax: Math.round(solarVal * 1.12),
+            loadPowerMin: Math.round(loadVal * 0.85), loadPowerMax: Math.round(loadVal + (i % 5 === 2 ? 1800 : 150)),
+            batteryPowerMin: Math.round(battPower - (i % 5 === 2 ? 1800 : 150)), batteryPowerMax: Math.round(battPower + 150),
           });
         }
         return data;
@@ -2018,6 +2038,21 @@
       const LOAD_STYLE = { width: 1.5, dash: [10, 3, 2, 3] };
       let currentChartTab = "prod";
       let liveDays = null; // per-day kWh from /api/days (Live mode)
+      // Timeframe: "live" (raw readings, last 15 min) or the candle size in minutes
+      let currentTf = "15";
+      try { currentTf = localStorage.getItem("pg-tf") || "15"; } catch (e) {}
+      const RECENT_MS = 15 * 60 * 1000;
+      let recentPoints = []; // raw readings of the last 15 min: { ts (ms), ...values }
+      function pushRecent(m) {
+        const ts = new Date(m.timestamp).getTime();
+        const last = recentPoints[recentPoints.length - 1];
+        if (!Number.isFinite(ts) || (last && ts <= last.ts)) return false;
+        recentPoints.push({ ...m, ts });
+        while (recentPoints.length && recentPoints[0].ts < ts - RECENT_MS) recentPoints.shift();
+        return true;
+      }
+      const isLiveTf = () => currentTf === "live" && currentTimeRange === "today";
+      const tfMinutes = () => (currentTf === "live" ? 15 : +currentTf || 15);
 
       const hexA = (hex, a) => hex + Math.round(a * 255).toString(16).padStart(2, "0");
       const fmtW = (w) => (Math.abs(w) >= 1000 ? `${(w / 1000).toFixed(1)} kW` : `${Math.round(w)} W`);
@@ -2079,17 +2114,20 @@
         });
       }
 
-      // Chart-only smoothing: raw 30 s readings are spiky (and the RS485 decode drops to 0 now and then),
-      // so each line shows 15-minute averages on every screen (5 min looked too jagged).
+      // Chart candles: each bucket of `bm` minutes becomes { x, y: average, lo: lowest, hi: highest }.
+      // lo/hi come from the server's per-30 s min/max when present (the peaks between saves),
+      // otherwise from the readings themselves (older logs, demo).
       // A run of empty buckets (server off) becomes a null, so the line breaks instead of bridging the gap.
-      const BUCKET_MIN = 15;
-      function bucketize(points, f, BUCKET_MIN) {
+      function bucketize(points, f, fLo, fHi, bm) {
         const sums = new Map();
         points.forEach((p) => {
-          const k = Math.floor((hourOf(p) * 60) / BUCKET_MIN);
-          const b = sums.get(k) || { n: 0, s: 0 };
+          const k = Math.floor((hourOf(p) * 60) / bm);
+          const v = f(p), lo = fLo ? fLo(p) : v, hi = fHi ? fHi(p) : v;
+          const b = sums.get(k) || { n: 0, s: 0, lo: Infinity, hi: -Infinity };
           b.n++;
-          b.s += f(p);
+          b.s += v;
+          b.lo = Math.min(b.lo, lo, v);
+          b.hi = Math.max(b.hi, hi, v);
           sums.set(k, b);
         });
         const keys = [...sums.keys()].sort((a, b) => a - b);
@@ -2097,22 +2135,28 @@
         const hs = points.map(hourOf);
         const steps = hs.slice(1).map((x, i) => (x - hs[i]) * 60).filter((d) => d > 0).sort((a, b) => a - b);
         const typicalMin = steps.length ? steps[steps.length >> 1] : 1;
-        const gapBuckets = Math.max(3, Math.ceil((typicalMin * 2) / BUCKET_MIN));
+        const gapBuckets = Math.max(3, Math.ceil((typicalMin * 2) / bm));
         const out = [];
         keys.forEach((k, i) => {
-          if (i && k - keys[i - 1] > gapBuckets) out.push({ x: ((keys[i - 1] + k + 1) / 2) * (BUCKET_MIN / 60), y: null });
+          if (i && k - keys[i - 1] > gapBuckets)
+            out.push({ x: ((keys[i - 1] + k + 1) / 2) * (bm / 60), y: null, lo: null, hi: null });
           const b = sums.get(k);
-          out.push({ x: ((k + 0.5) * BUCKET_MIN) / 60, y: b.s / b.n });
+          out.push({ x: ((k + 0.5) * bm) / 60, y: b.s / b.n, lo: b.lo, hi: b.hi });
         });
         return out;
       }
+      // Per-30 s low/high logged by the server (null on rows written before candles existed)
+      const numOr = (v, d) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+      const lowOf = (key, f) => (p) => numOr(p[key + "Min"], f(p));
+      const highOf = (key, f) => (p) => numOr(p[key + "Max"], f(p));
 
-      // The series on each tab: [colour, label, value at one reading (W), value per day (kWh), optional line style]
+      // The series on each tab: [colour, label, value at one reading (W), value per day (kWh), optional line style,
+      //                           optional logged key whose low–high band is shaded behind the line]
       function tabSeries() {
         if (currentChartTab === "prod")
           return [
-            [SRC.solar, "Solar", (p) => p.pvPower || 0, (d) => d.solar],
-            [SRC.home, "Load", (p) => p.loadPower || 0, (d) => d.load],
+            [SRC.solar, "Solar", (p) => p.pvPower || 0, (d) => d.solar, null, "pvPower"],
+            [SRC.home, "Load", (p) => p.loadPower || 0, (d) => d.load, null, "loadPower"],
           ];
         if (currentChartTab === "source")
           return [
@@ -2123,7 +2167,7 @@
           ];
         return currentTimeRange !== "week"
           ? [
-              [SRC.battery, "Battery (+ charging, − discharging)", (p) => p.batteryPower || 0],
+              [SRC.battery, "Battery (+ charging, − discharging)", (p) => p.batteryPower || 0, null, null, "batteryPower"],
               [SRC.grid, "Grid", (p) => Math.max(0, p.gridPower || 0)],
               [SRC.home, "Load", (p) => p.loadPower || 0, null, LOAD_STYLE],
             ]
@@ -2192,11 +2236,12 @@
           return;
         }
         el.innerHTML = series
-          .map(([, label, f]) => {
+          .map(([, label, f, , , key]) => {
+            const hi = key ? highOf(key, f) : f;
             let best = null;
-            pts.forEach((p) => { if (!best || f(p) > f(best)) best = p; });
-            return `<span class="peak-chip"><span class="peak-lbl">${label} peak</span>` +
-              `<b>${fmtW(f(best))}</b><span class="peak-time">${hourLabel(hourOf(best))}</span></span>`;
+            pts.forEach((p) => { if (!best || hi(p) > hi(best)) best = p; });
+            return `<span class="peak-chip"><span class="peak-lbl">${label} peak${isLiveTf() ? " · 15 min" : ""}</span>` +
+              `<b>${fmtW(hi(best))}</b><span class="peak-time">${hourLabel(hourOf(best))}</span></span>`;
           })
           .join("");
         el.classList.remove("hidden");
@@ -2205,16 +2250,32 @@
       function buildTrendConfig() {
         const th = chartTheme();
         const today = currentTimeRange !== "week"; // Today or a picked day: one 24 h axis
-        const pin = today && (document.getElementById("chartScroll")?.clientWidth || 0) < TODAY_CHART_MIN_W;
+        const live = isLiveTf();
+        const pin = today && !live && (document.getElementById("chartScroll")?.clientWidth || 0) < TODAY_CHART_MIN_W;
         const series = tabSeries();
-        const bm = BUCKET_MIN;
-        const pts = today ? todayPoints() : [];
+        const bm = tfMinutes();
+        const pts = live ? recentPoints : today ? todayPoints() : [];
         const days = today ? [] : weekDays();
-        const datasets = series.map(([col, label, perReading, perDay, style], i) => {
+        const bands = [];
+        const datasets = series.map(([col, label, perReading, perDay, style, key], i) => {
           const st = style || LINE_STYLE[i];
+          const c = th.mono ? th.ink : col;
+          let data;
+          if (live) data = pts.map((p) => ({ x: p.ts, y: perReading(p) })); // every reading: no averaging
+          else if (today) {
+            data = bucketize(pts, perReading, key && lowOf(key, perReading), key && highOf(key, perReading), bm);
+            if (key) {
+              // Low edge, then the high edge filled down to it (drawn behind the lines)
+              const edge = { borderWidth: 0, pointRadius: 0, pointHitRadius: 0, cubicInterpolationMode: "monotone",
+                             spanGaps: false, band: true, order: 10 };
+              bands.push({ ...edge, label: label + " low", data: data.map((d) => ({ x: d.x, y: d.lo })), fill: false });
+              bands.push({ ...edge, label: label + " high", data: data.map((d) => ({ x: d.x, y: d.hi })),
+                           fill: "-1", backgroundColor: hexA(c, th.mono ? 0.12 : 0.16) });
+            }
+          } else data = days.map(perDay);
           return {
             label,
-            data: today ? bucketize(pts, perReading, bm) : days.map(perDay),
+            data,
             borderColor: th.mono ? th.ink : col,
             backgroundColor: th.mono ? th.ink : col,
             borderWidth: st.width,
@@ -2226,8 +2287,10 @@
             pointRadius: today ? 0 : 3,
             pointHoverRadius: 4,
             pointHitRadius: 8,
+            order: 0,
           };
         });
+        datasets.push(...bands); // after the lines, so the lines keep their indexes for live updates
         const yAxis = {
           position: "right",
           beginAtZero: true,
@@ -2238,7 +2301,19 @@
           border: { display: false },
           ticks: { display: !pin, color: th.muted, maxTicksLimit: 5, padding: 6, callback: (v) => (today ? fmtW(v) : `${v} kWh`) },
         };
-        const xAxis = today
+        const nowMs = live ? Math.max(Date.now(), pts.length ? pts[pts.length - 1].ts : 0) : 0;
+        const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        const xAxis = live
+          ? {
+              type: "linear", min: nowMs - RECENT_MS, max: nowMs,
+              grid: { color: th.grid, drawTicks: false },
+              border: { display: false },
+              ticks: {
+                stepSize: 3 * 60 * 1000, color: th.muted, padding: 6, maxRotation: 0, font: { size: 10 },
+                callback: (v) => clock(v),
+              },
+            }
+          : today
           ? {
               type: "linear", min: 0, max: 24,
               grid: { color: th.grid, drawTicks: false },
@@ -2269,9 +2344,19 @@
                 pinnedAxis: { on: pin },
                 legend: { display: false }, // drawn above the chart as line samples
                 tooltip: {
+                  filter: (it) => !it.dataset.band,
                   callbacks: {
-                    title: (items) => (today ? hourLabel(items[0].parsed.x) : items[0].label),
-                    label: (it) => ` ${it.dataset.label}: ${today ? fmtW(it.parsed.y) : `${fmtKwh(it.parsed.y)} kWh`}`,
+                    title: (items) =>
+                      live ? new Date(items[0].parsed.x).toLocaleTimeString()
+                      : today ? `${hourLabel(items[0].parsed.x)}${bm > 1 ? ` · ${bm} min avg` : ""}`
+                      : items[0].label,
+                    label: (it) => {
+                      if (!today) return ` ${it.dataset.label}: ${fmtKwh(it.parsed.y)} kWh`;
+                      const d = it.raw;
+                      const range = d && d.hi != null && Math.round(d.hi) !== Math.round(d.lo)
+                        ? `  (${fmtW(d.lo)} – ${fmtW(d.hi)})` : "";
+                      return ` ${it.dataset.label}: ${fmtW(it.parsed.y)}${range}`;
+                    },
                   },
                 },
               },
@@ -2281,17 +2366,30 @@
         };
       }
 
+      function renderTfBar() {
+        const bar = document.getElementById("tfBar");
+        bar.classList.toggle("hidden", currentTimeRange === "week");
+        const shown = currentTf === "live" && currentTimeRange !== "today" ? "15" : currentTf;
+        bar.querySelectorAll(".tf-btn").forEach((b) => {
+          b.classList.toggle("active-tab", b.dataset.tf === shown);
+          b.classList.toggle("hidden", b.dataset.tf === "live" && currentTimeRange !== "today"); // past days: logs only
+        });
+      }
+
       function renderChart() {
         const today = currentTimeRange !== "week";
-        const empty = today ? !todayPoints().length : !weekDays().length;
+        const live = isLiveTf();
+        const pts = live ? recentPoints : today ? todayPoints() : [];
+        const empty = today ? !pts.length : !weekDays().length;
         document.getElementById("chartEmpty").classList.toggle("hidden", !empty);
+        renderTfBar();
         const { series, config } = buildTrendConfig();
         renderLegend(series);
-        renderPeak(series, today ? todayPoints() : []);
+        renderPeak(series, pts);
         if (chartInstance) chartInstance.destroy();
         chartInstance = null;
         // 24 hourly labels need ~40 px each; narrower screens get a sideways-scrolling chart
-        document.getElementById("chartBox").style.minWidth = today ? TODAY_CHART_MIN_W + "px" : "";
+        document.getElementById("chartBox").style.minWidth = today && !live ? TODAY_CHART_MIN_W + "px" : "";
         if (empty) {
           document.getElementById("chartYAxis").classList.add("hidden");
           pinnedAxisKey = "";
@@ -2299,7 +2397,7 @@
         }
         const ctx = document.getElementById("powerChartCanvas").getContext("2d");
         chartInstance = new Chart(ctx, config);
-        if (currentTimeRange === "today" && scrollToNowPending) {
+        if (currentTimeRange === "today" && !live && scrollToNowPending) {
           scrollToNowPending = false;
           scrollChartToNow();
         }
@@ -2407,13 +2505,15 @@
       let ageTimer = null;
 
       // New 30-second sample: refresh today's chart data in place (no rebuild, no flicker)
-      function appendPointToChart(p) {
+      function appendPointToChart() {
         if (document.hidden) return; // redrawn in full when the tab becomes visible
         if (currentTimeRange !== "today") return;
         if (!chartInstance) return renderChart();
         const fresh = buildTrendConfig().config;
         chartInstance.data.datasets.forEach((d, i) => (d.data = fresh.data.datasets[i].data));
+        if (isLiveTf()) Object.assign(chartInstance.options.scales.x, fresh.options.scales.x); // slide the 15 min window
         chartInstance.update("none");
+        if (isLiveTf()) renderPeak(tabSeries(), recentPoints);
       }
 
       // One short flash of the status LED when a new reading arrives (instead of pulsing forever).
@@ -2457,13 +2557,17 @@
         document.getElementById("serialStatusMsg").title =
           `${st.port} · ${st.mode} · frames ok ${st.goodFrames} / bad ${st.badFrames}` +
           (m.gridVoltageEstimated ? " · grid V ≈ output V" : "");
+        // Newest 30 s candle (average + low/high of every reading in it)
+        const c = st.candle;
         const last = serialHistory[serialHistory.length - 1];
-        if (!last || lastDataAt - last.timestamp >= 30000) {
-          const p = toHistoryPoint(m);
-          serialHistory.push(p);
+        let changed = false;
+        if (c && (!last || new Date(c.timestamp) > last.timestamp)) {
+          serialHistory.push(toHistoryPoint(c));
           if (serialHistory.length > 2880) serialHistory.shift();
-          appendPointToChart(p);
+          changed = !isLiveTf();
         }
+        if (pushRecent(m) && isLiveTf()) changed = true;
+        if (changed) appendPointToChart();
         if (st.raw && !document.getElementById("rawMonitorPanel").classList.contains("hidden")) {
           rawLogEntries = st.raw;
           addRawLog("");
@@ -2504,6 +2608,10 @@
           const hist = await (await fetch(API + "/api/history")).json();
           serialHistory = hist.map(toHistoryPoint);
         } catch (e) {}
+        recentPoints = [];
+        try {
+          (await (await fetch(API + "/api/recent", { cache: "no-store" })).json()).forEach(pushRecent);
+        } catch (e) {} // older server without /api/recent: Live fills up from the stream
         isSerialConnected = true;
         renderChart();
         if (!ageTimer) ageTimer = setInterval(tickAge, 1000);
@@ -2622,6 +2730,7 @@
           if (document.hidden) return; // nothing to draw for a hidden tab
           latestMetrics = demoTick();
           updateUIFromMetrics(latestMetrics); // the demo chart is static: no need to rebuild it each tick
+          if (pushRecent(latestMetrics) && isLiveTf()) appendPointToChart();
         }, 1800);
       }
       function setMode(mode) {
@@ -2638,6 +2747,7 @@
         }
         if (mode === "demo") {
           stopLive();
+          recentPoints = [];
           isSerialConnected = false;
           document.getElementById("serialPanel").classList.add("hidden");
           document.getElementById("statusText").innerText = "Demo Mode";
@@ -2948,6 +3058,14 @@
           e.preventDefault();
           openDay(tr.dataset.date, tr.dataset.label);
         }
+      });
+      document.querySelectorAll(".tf-btn").forEach((btn) => {
+        btn.onclick = () => {
+          currentTf = btn.dataset.tf;
+          try { localStorage.setItem("pg-tf", currentTf); } catch (e) {}
+          scrollToNowPending = true;
+          renderChart();
+        };
       });
       document.querySelectorAll(".chart-tab").forEach((btn) => {
         btn.onclick = () => {

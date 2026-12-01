@@ -37,6 +37,39 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Logs live outside the project folder so editor live-reload doesn't refresh the page
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PowerGray", "logs")
 
+# History is kept as 30 s "candles": every reading in the window is folded into one row.
+# BAND_KEYS get the average plus min/max (the peaks between saves); AVG_KEYS just the average,
+# so energy totals use every reading instead of one snapshot per 30 s.
+BUCKET_S = 30
+BAND_KEYS = ("pvPower", "loadPower", "batteryPower", "batteryVoltage")
+AVG_KEYS = ("gridPower", "solarToLoad", "batteryToLoad", "gridToLoad", "apparentPower")
+RECENT_S = 15 * 60  # raw readings kept in memory (not on disk) for the Live chart
+RECENT_KEYS = ("timestamp", "pvPower", "loadPower", "batteryPower", "batteryVoltage",
+               "gridPower", "solarToLoad", "batteryToLoad", "gridToLoad")
+CSV_KEYS = ["timestamp", "pvPower", "pvVoltage", "pvCurrent", "loadPower", "apparentPower",
+            "outputVoltage", "outputFrequency", "gridVoltage", "gridFrequency", "gridPower",
+            "batteryVoltage", "batterySoc", "batteryPower", "batteryDischargeCurrent",
+            "invTemp", "busVoltage", "invStatus", "statusBits",
+            # added with 30 s candles (older files are upgraded in place on the next write)
+            "solarToLoad", "batteryToLoad", "gridToLoad", "samples",
+            *[f"{k}{e}" for k in BAND_KEYS for e in ("Min", "Max")]]
+
+
+def aggregate(readings):
+    """Fold the readings of one bucket into a single row: the last reading's state and
+    settings, with the averages of the power values and min/max of BAND_KEYS."""
+    row = dict(readings[-1])
+    for k in BAND_KEYS + AVG_KEYS:
+        vals = [r[k] for r in readings
+                if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
+        if not vals:
+            continue
+        row[k] = round(sum(vals) / len(vals), 2 if k == "batteryVoltage" else 1)
+        if k in BAND_KEYS:
+            row[k + "Min"], row[k + "Max"] = min(vals), max(vals)
+    row["samples"] = len(readings)
+    return row
+
 
 def migrate_old_logs():
     """Move CSVs from the old <project>/logs folder to LOG_DIR (one-time)."""
@@ -61,6 +94,24 @@ def migrate_old_logs():
         os.rmdir(old)
     except OSError:
         pass
+
+
+def upgrade_csv(path):
+    """Rewrite a day file whose header lacks newer CSV_KEYS columns (old rows get blanks)."""
+    try:
+        with open(path, newline="") as fh:
+            r = csv.DictReader(fh)
+            if r.fieldnames == CSV_KEYS:
+                return
+            rows = list(r)
+        tmp = path + ".tmp"
+        with open(tmp, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=CSV_KEYS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"Could not upgrade log {path}: {e} (continuing)")
 
 
 def day_log_path(day):
@@ -604,8 +655,10 @@ class Inverter:
         self.last_raw = ""
         self.last_error = None
         self.ok = self.bad = 0
-        self.history = deque(maxlen=2880)  # 24 h at 30 s
-        self._last_hist = 0
+        self.history = deque(maxlen=2880)  # 24 h of 30 s candles
+        self.bucket, self.bucket_end = [], 0.0  # readings of the candle being built
+        self.recent = deque()  # (time, reading) of the last RECENT_S seconds, for the Live chart
+        self._csv_checked = None  # day file whose header is known to match CSV_KEYS
         self.raw_log = deque(maxlen=30)
         # Warnings (QPIWS) + event log
         self.cycle = 0
@@ -741,10 +794,18 @@ class Inverter:
                                 self.latest = m
                                 self.ok += 1
                                 now = time.time()
-                                if now - self._last_hist >= 30:
-                                    self._last_hist = now
-                                    self.history.append(m)
-                                    self.log_csv(m)
+                                self.recent.append((now, {k: m.get(k) for k in RECENT_KEYS}))
+                                while self.recent and self.recent[0][0] < now - RECENT_S:
+                                    self.recent.popleft()
+                                # Candles close on the wall clock (:00 / :30), so rows line up across restarts
+                                if self.bucket and now >= self.bucket_end:
+                                    row = aggregate(self.bucket)
+                                    self.history.append(row)
+                                    self.log_csv(row)
+                                    self.bucket = []
+                                if not self.bucket:
+                                    self.bucket_end = (now // BUCKET_S + 1) * BUCKET_S
+                                self.bucket.append(m)
                         else:
                             self.bad += 1
                         with self.new_data:
@@ -852,12 +913,11 @@ class Inverter:
         path = day_log_path(datetime.now())
         os.makedirs(os.path.dirname(path), exist_ok=True)
         new = not os.path.exists(path)
-        keys = ["timestamp", "pvPower", "pvVoltage", "pvCurrent", "loadPower", "apparentPower",
-                "outputVoltage", "outputFrequency", "gridVoltage", "gridFrequency", "gridPower",
-                "batteryVoltage", "batterySoc", "batteryPower", "batteryDischargeCurrent",
-                "invTemp", "busVoltage", "invStatus", "statusBits"]
+        if not new and self._csv_checked != path:
+            upgrade_csv(path)
+        self._csv_checked = path
         with open(path, "a", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+            w = csv.DictWriter(fh, fieldnames=CSV_KEYS, extrasaction="ignore")
             if new:
                 w.writeheader()
             w.writerow(m)
@@ -872,6 +932,7 @@ class Inverter:
                 "badFrames": self.bad,
                 "error": self.last_error,
                 "metrics": self.latest,
+                "candle": self.history[-1] if self.history else None,  # newest 30 s candle
                 "events": list(self.events)[:20],
             }
 
@@ -1139,6 +1200,10 @@ def make_handler(inv: Inverter, auth: Auth):
             if p == "/api/history":
                 with inv.lock:
                     return self._json(list(inv.history))
+            if p == "/api/recent":
+                # Raw readings of the last 15 min (memory only), for the Live chart
+                with inv.lock:
+                    return self._json([r for _, r in inv.recent])
             if p == "/api/raw":
                 return self._json({"last": inv.last_raw, "log": list(inv.raw_log)})
             if p == "/api/stream":
@@ -1196,7 +1261,7 @@ def daily_energy(days=7):
                     bp, gp = float(row["batteryPower"]), float(row.get("gridPower") or 0)
                 except (KeyError, ValueError, TypeError):
                     continue
-                s2l, b2l, g2l = split_load(load, pv, bp, csv_mode(row.get("invStatus"), gp))
+                s2l, b2l, g2l = row_split(row, load, pv, bp, gp)
                 dt = 30.0 if prev is None else min(120.0, max(0.0, (t - prev).total_seconds()))
                 prev = t
                 h = dt / 3600.0 / 1000.0  # W·s -> kWh
@@ -1208,6 +1273,15 @@ def daily_energy(days=7):
         out.append({"day": f"{day:%a %d %b}", "date": f"{day:%Y-%m-%d}",
                     **{k: round(v, 2) for k, v in tot.items()}})
     return out
+
+
+def row_split(row, load, pv, bp, gp):
+    """Load split of a logged row: the averaged split when the row has one (30 s candles),
+    otherwise worked out from the row's own values (older snapshot rows)."""
+    try:
+        return tuple(float(row[k]) for k in ("solarToLoad", "batteryToLoad", "gridToLoad"))
+    except (KeyError, ValueError, TypeError):
+        return split_load(load, pv, bp, csv_mode(row.get("invStatus"), gp))
 
 
 def csv_mode(status, grid_w):
@@ -1232,10 +1306,10 @@ def day_rows(date_str):
                 try:
                     row[k] = float(v)
                 except (TypeError, ValueError):
-                    pass
-            load, pv, bp = row.get("loadPower", 0), row.get("pvPower", 0), row.get("batteryPower", 0)
-            gp = row.get("gridPower", 0)
-            s2l, b2l, g2l = split_load(load, pv, bp, csv_mode(row.get("invStatus"), gp))
+                    if v == "":
+                        row[k] = None  # column added after this row was written
+            num = lambda k: row[k] if isinstance(row.get(k), float) else 0.0
+            s2l, b2l, g2l = row_split(row, num("loadPower"), num("pvPower"), num("batteryPower"), num("gridPower"))
             row.update(solarToLoad=s2l, batteryToLoad=b2l, gridToLoad=g2l)
             rows.append(row)
     return rows

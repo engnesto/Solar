@@ -103,11 +103,9 @@
       }
       .peak-chip .peak-lbl { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.65; }
       .peak-chip .peak-time { opacity: 0.65; }
-      /* Pinned W scale over a sideways-scrolling Today chart */
-      #chartYAxis span {
-        position: absolute; right: 0; transform: translateY(-50%);
-        font-size: 10px; padding: 0 4px; border-radius: 4px; white-space: nowrap;
-      }
+      /* Pan / zoom chart */
+      #chartBox.zoomable { cursor: grab; touch-action: pan-y; }
+      #chartBox.zoomable.dragging { cursor: grabbing; }
       .glow-green {
         text-shadow: 0 0 4px #2ecc71;
       }
@@ -1551,7 +1549,7 @@
           <div id="chartLegend" class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-300"></div>
           <!-- Candle size, like a trading chart: the line is the average, the shaded band the low–high -->
           <div id="tfBar" class="flex gap-1 bg-gray-800/50 rounded-lg p-1" role="group" aria-label="Chart timeframe">
-            <button data-tf="live" class="tf-btn" title="Every reading of the last 15 minutes">Live</button>
+            <button data-tf="live" class="tf-btn" title="Every single reading today (about one every 5 s)">Live</button>
             <button data-tf="1" class="tf-btn">1m</button>
             <button data-tf="5" class="tf-btn">5m</button>
             <button data-tf="15" class="tf-btn">15m</button>
@@ -1559,20 +1557,21 @@
           </div>
         </div>
         <div id="chartPeak" class="hidden flex flex-wrap gap-2 -mt-1"
-             title="Highest single reading (the lines are averages; the shaded band shows each period's low–high)"></div>
+             title="Highest single reading in the visible time range (the lines are averages; the shaded band shows each period's low–high)"></div>
         <div class="relative">
-          <!-- Today view needs room for 24 hourly labels: on narrow screens it scrolls sideways,
-               and the W scale is pinned over the right edge (#chartYAxis) so it stays readable -->
-          <div id="chartYAxis" class="hidden absolute top-0 right-0 bottom-0 w-12 pointer-events-none z-10"></div>
-          <div id="chartScroll" class="overflow-x-auto">
-            <div id="chartBox" class="relative h-60 sm:h-72">
-              <canvas id="powerChartCanvas" aria-label="Power trend chart"></canvas>
-            </div>
+          <!-- Today / picked day: wheel or pinch zooms the time axis, drag pans, double-click resets -->
+          <div id="chartBox" class="relative h-60 sm:h-72 select-none">
+            <canvas id="powerChartCanvas" aria-label="Power trend chart"></canvas>
           </div>
+          <button id="chartNowBtn" type="button" class="tf-btn active-tab hidden absolute top-1 left-1 z-10"
+                  title="Back to the latest reading (or double-click the chart)">Now <i class="fas fa-arrow-right"></i></button>
           <div id="chartEmpty" class="hidden absolute inset-0 flex items-center justify-center text-sm text-gray-500">
             waiting for data…
           </div>
         </div>
+        <p id="chartHint" class="text-[11px] text-gray-500 -mt-2">
+          Scroll or pinch to zoom · drag to pan · double-click to reset
+        </p>
       </div>
 
       <!-- Weekly Summary Table -->
@@ -2041,14 +2040,13 @@
       // Timeframe: "live" (raw readings, last 15 min) or the candle size in minutes
       let currentTf = "15";
       try { currentTf = localStorage.getItem("pg-tf") || "15"; } catch (e) {}
-      const RECENT_MS = 15 * 60 * 1000;
-      let recentPoints = []; // raw readings of the last 15 min: { ts (ms), ...values }
+      let recentPoints = []; // every raw reading of today: { ts (ms), h (hour of day), ...values }
       function pushRecent(m) {
-        const ts = new Date(m.timestamp).getTime();
+        const t = new Date(m.timestamp), ts = t.getTime();
         const last = recentPoints[recentPoints.length - 1];
         if (!Number.isFinite(ts) || (last && ts <= last.ts)) return false;
-        recentPoints.push({ ...m, ts });
-        while (recentPoints.length && recentPoints[0].ts < ts - RECENT_MS) recentPoints.shift();
+        if (last && new Date(last.ts).toDateString() !== t.toDateString()) recentPoints = []; // new day
+        recentPoints.push({ ...m, ts, h: t.getHours() + t.getMinutes() / 60 + t.getSeconds() / 3600 });
         return true;
       }
       const isLiveTf = () => currentTf === "live" && currentTimeRange === "today";
@@ -2207,25 +2205,151 @@
         },
       };
 
-      // When the Today chart scrolls sideways, its right-hand W scale would be off screen most of the
-      // time. Instead the chart hides its own tick labels and this plugin mirrors them into #chartYAxis,
-      // which sits over the right edge of the visible area.
-      let pinnedAxisKey = "";
-      const pinnedAxis = {
-        id: "pinnedAxis",
-        afterDraw(chart, _args, opts) {
-          const box = document.getElementById("chartYAxis");
-          if (!opts.on) { box.classList.add("hidden"); pinnedAxisKey = ""; return; }
-          const y = chart.scales.y, th = chartTheme();
-          const key = y.ticks.map((t) => t.value).join() + "|" + y.top + "|" + y.bottom + "|" + currentTheme();
-          if (key === pinnedAxisKey) return;
-          pinnedAxisKey = key;
-          box.innerHTML = y.ticks
-            .map((t) => `<span style="top:${y.getPixelForValue(t.value)}px;color:${th.muted};background:${th.surface}e6">${fmtW(t.value)}</span>`)
-            .join("");
-          box.classList.remove("hidden");
-        },
-      };
+      // ---- Pan / zoom (Today and picked days). The timeframe sets the candle size; the view sets
+      // which hours are on screen, like a trading chart. Hours of the day (0–24) on the x axis.
+      const TF_SPAN = { live: 0.5, 1: 3, 5: 8, 15: 24, 60: 24 }; // default visible hours per timeframe
+      const view = { span: 24, end: 24, follow: true }; // follow = keep the latest reading in view
+      const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+      const clockHour = () => { const d = new Date(); return d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600; };
+      const zoomable = () => currentTimeRange !== "week";
+      // Closest zoom: ~10 candles (Live: 2 minutes)
+      const minSpan = () => (isLiveTf() ? 2 / 60 : Math.max(2 / 60, (tfMinutes() * 10) / 60));
+      function resetView() {
+        view.span = currentTimeRange === "today" ? TF_SPAN[currentTf] || 24 : 24;
+        view.follow = true;
+      }
+      // How far right the view may go: a little past "now" today, the end of the day otherwise
+      const maxEnd = (span) => (currentTimeRange === "today" ? Math.min(24, clockHour() + span * 0.25) : 24);
+      function viewRange() {
+        const span = clamp(view.span, minSpan(), 24);
+        let end = view.follow ? (currentTimeRange === "today" ? clockHour() + span * 0.04 : 24) : view.end;
+        end = clamp(end, span, 24);
+        return [end - span, end];
+      }
+      function setView(start, span) {
+        span = clamp(span, minSpan(), 24);
+        const end = clamp(start + span, span, Math.max(span, maxEnd(span)));
+        view.span = span;
+        view.end = end;
+        view.follow = currentTimeRange === "today" && end >= clockHour(); // back at "now": follow again
+      }
+      // Tick spacing for the visible span: about one label per 90 px
+      function xStep(span, px) {
+        const want = Math.max(3, px / 90);
+        return [1, 2, 5, 10, 15, 30, 60, 120, 180, 360].map((m) => m / 60).find((st) => span / st <= want) || 6;
+      }
+      const secLabel = (h) => new Date(2000, 0, 1, 0, 0, Math.round(h * 3600)).toLocaleTimeString();
+      function applyView(chart = chartInstance) {
+        if (!chart || !zoomable()) return;
+        const [a, b] = viewRange();
+        const x = chart.options.scales.x;
+        x.min = a;
+        x.max = b;
+        x.ticks.stepSize = xStep(b - a, chart.chartArea ? chart.chartArea.width : chart.width);
+        // Chart.js fits y to the points inside [a, b]; also count the one just outside each edge,
+        // since the line runs to them (else a window between two sparse points fits to nothing)
+        let lo = 0, hi = -Infinity;
+        chart.data.datasets.forEach((ds) => {
+          const d = ds.data;
+          let i = 0;
+          while (i < d.length && d[i].x < a) i++;
+          let j = i;
+          while (j < d.length && d[j].x <= b) j++;
+          [d[i - 1], d[j]].forEach((p) => {
+            if (p && p.y != null) { lo = Math.min(lo, p.y); hi = Math.max(hi, p.y); }
+          });
+        });
+        chart.options.scales.y.suggestedMin = lo;
+        chart.options.scales.y.suggestedMax = hi > -Infinity ? hi : undefined;
+        document.getElementById("chartNowBtn").classList.toggle("hidden", view.follow);
+      }
+      function chartPoints() {
+        return isLiveTf() ? recentPoints : currentTimeRange === "week" ? [] : todayPoints();
+      }
+      function visiblePoints(pts) {
+        if (!zoomable()) return pts;
+        const [a, b] = viewRange();
+        return pts.filter((p) => { const h = p.h ?? hourOf(p); return h >= a && h <= b; });
+      }
+      let viewRaf = 0;
+      function redrawView() {
+        if (viewRaf) return;
+        viewRaf = requestAnimationFrame(() => {
+          viewRaf = 0;
+          if (!chartInstance) return;
+          applyView();
+          chartInstance.update("none");
+          renderPeak(tabSeries(), visiblePoints(chartPoints()));
+        });
+      }
+      // Pointer position as a fraction (0–1) across the plot area
+      function plotFrac(clientX) {
+        const ca = chartInstance.chartArea, r = chartInstance.canvas.getBoundingClientRect();
+        return clamp((clientX - r.left - ca.left) / (ca.right - ca.left), 0, 1);
+      }
+      function zoomAt(factor, frac) {
+        const [a, b] = viewRange();
+        const anchor = a + (b - a) * frac;
+        const span = clamp((b - a) * factor, minSpan(), 24);
+        setView(anchor - span * frac, span);
+        redrawView();
+      }
+      function panBy(px) {
+        const [a, b] = viewRange(), ca = chartInstance.chartArea;
+        setView(a - (px / (ca.right - ca.left)) * (b - a), b - a);
+        redrawView();
+      }
+      (function setupGestures() {
+        const box = document.getElementById("chartBox");
+        const ptrs = new Map(); // active pointers: id -> clientX
+        let pinch = null; // { dist, mid }
+        box.addEventListener("wheel", (e) => {
+          if (!chartInstance || !zoomable()) return;
+          e.preventDefault();
+          if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return panBy(-e.deltaX); // sideways trackpad swipe
+          const dy = e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY; // lines -> pixels
+          zoomAt(Math.exp(clamp(dy, -200, 200) * 0.002), plotFrac(e.clientX));
+        }, { passive: false });
+        box.addEventListener("pointerdown", (e) => {
+          if (!chartInstance || !zoomable() || (e.pointerType === "mouse" && e.button !== 0)) return;
+          ptrs.set(e.pointerId, e.clientX);
+          box.setPointerCapture(e.pointerId);
+          box.classList.add("dragging");
+          if (ptrs.size === 2) {
+            const [x1, x2] = [...ptrs.values()];
+            pinch = { dist: Math.abs(x2 - x1) || 1, mid: (x1 + x2) / 2 };
+          }
+        });
+        box.addEventListener("pointermove", (e) => {
+          if (!ptrs.has(e.pointerId) || !chartInstance) return;
+          const prev = ptrs.get(e.pointerId);
+          ptrs.set(e.pointerId, e.clientX);
+          if (ptrs.size === 1) return panBy(e.clientX - prev);
+          if (ptrs.size === 2 && pinch) {
+            const [x1, x2] = [...ptrs.values()];
+            const dist = Math.abs(x2 - x1) || 1, mid = (x1 + x2) / 2;
+            zoomAt(pinch.dist / dist, plotFrac(mid));
+            if (mid !== pinch.mid) panBy(mid - pinch.mid);
+            pinch = { dist, mid };
+          }
+        });
+        const up = (e) => {
+          ptrs.delete(e.pointerId);
+          if (ptrs.size < 2) pinch = null;
+          if (!ptrs.size) box.classList.remove("dragging");
+        };
+        box.addEventListener("pointerup", up);
+        box.addEventListener("pointercancel", up); // e.g. the page took over a vertical swipe
+        box.addEventListener("dblclick", () => {
+          if (!zoomable()) return;
+          resetView();
+          redrawView();
+        });
+        document.getElementById("chartNowBtn").onclick = () => {
+          resetView();
+          redrawView();
+        };
+      })();
 
       // Above the chart: the highest single reading, since the lines are short averages and run lower
       // One small chip per line: "SOLAR PEAK  357 W  8:53 AM"
@@ -2240,8 +2364,8 @@
             const hi = key ? highOf(key, f) : f;
             let best = null;
             pts.forEach((p) => { if (!best || hi(p) > hi(best)) best = p; });
-            return `<span class="peak-chip"><span class="peak-lbl">${label} peak${isLiveTf() ? " · 15 min" : ""}</span>` +
-              `<b>${fmtW(hi(best))}</b><span class="peak-time">${hourLabel(hourOf(best))}</span></span>`;
+            return `<span class="peak-chip"><span class="peak-lbl">${label} peak</span>` +
+              `<b>${fmtW(hi(best))}</b><span class="peak-time">${(isLiveTf() ? secLabel : hourLabel)(best.h ?? hourOf(best))}</span></span>`;
           })
           .join("");
         el.classList.remove("hidden");
@@ -2251,17 +2375,23 @@
         const th = chartTheme();
         const today = currentTimeRange !== "week"; // Today or a picked day: one 24 h axis
         const live = isLiveTf();
-        const pin = today && !live && (document.getElementById("chartScroll")?.clientWidth || 0) < TODAY_CHART_MIN_W;
         const series = tabSeries();
         const bm = tfMinutes();
-        const pts = live ? recentPoints : today ? todayPoints() : [];
+        const pts = chartPoints();
         const days = today ? [] : weekDays();
         const bands = [];
         const datasets = series.map(([col, label, perReading, perDay, style, key], i) => {
           const st = style || LINE_STYLE[i];
           const c = th.mono ? th.ink : col;
           let data;
-          if (live) data = pts.map((p) => ({ x: p.ts, y: perReading(p) })); // every reading: no averaging
+          if (live) {
+            // every reading, no averaging; a break where readings stopped for over a minute
+            data = [];
+            pts.forEach((p, j) => {
+              if (j && p.ts - pts[j - 1].ts > 60000) data.push({ x: (p.h + pts[j - 1].h) / 2, y: null });
+              data.push({ x: p.h, y: perReading(p) });
+            });
+          }
           else if (today) {
             data = bucketize(pts, perReading, key && lowOf(key, perReading), key && highOf(key, perReading), bm);
             if (key) {
@@ -2283,6 +2413,8 @@
             borderCapStyle: "round",
             fill: false,
             cubicInterpolationMode: "monotone",
+            tension: 0, // Live: straight segments between readings (curves would invent values)
+            ...(live ? { cubicInterpolationMode: "default" } : {}),
             spanGaps: false,
             pointRadius: today ? 0 : 3,
             pointHoverRadius: 4,
@@ -2294,33 +2426,30 @@
         const yAxis = {
           position: "right",
           beginAtZero: true,
+          grace: "5%", // fits the visible time range only (Chart.js skips points outside x min/max)
           grid: {
             color: (c) => (c.tick?.value === 0 ? th.muted : th.grid), // zero line stands out (battery goes negative)
             drawTicks: false,
           },
           border: { display: false },
-          ticks: { display: !pin, color: th.muted, maxTicksLimit: 5, padding: 6, callback: (v) => (today ? fmtW(v) : `${v} kWh`) },
+          ticks: { color: th.muted, maxTicksLimit: 5, padding: 6, callback: (v) => (today ? fmtW(v) : `${v} kWh`) },
         };
-        const nowMs = live ? Math.max(Date.now(), pts.length ? pts[pts.length - 1].ts : 0) : 0;
-        const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-        const xAxis = live
+        const [vMin, vMax] = viewRange();
+        const boxW = document.getElementById("chartBox").clientWidth || 600;
+        const xAxis = today
           ? {
-              type: "linear", min: nowMs - RECENT_MS, max: nowMs,
+              type: "linear", min: vMin, max: vMax,
               grid: { color: th.grid, drawTicks: false },
               border: { display: false },
               ticks: {
-                stepSize: 3 * 60 * 1000, color: th.muted, padding: 6, maxRotation: 0, font: { size: 10 },
-                callback: (v) => clock(v),
-              },
-            }
-          : today
-          ? {
-              type: "linear", min: 0, max: 24,
-              grid: { color: th.grid, drawTicks: false },
-              border: { display: false },
-              ticks: {
-                stepSize: 1, autoSkip: false, color: th.muted, padding: 6, maxRotation: 0, font: { size: 10 },
-                callback: (v) => (Number.isInteger(v) && v < 24 ? hourTick(v) : ""),
+                stepSize: xStep(vMax - vMin, boxW - 60), autoSkip: false, color: th.muted, padding: 6, maxRotation: 0,
+                font: { size: 10 },
+                // only labels on whole steps (Chart.js also puts ticks at the window edges)
+                callback(v) {
+                  const st = this.options.ticks.stepSize;
+                  if (Math.abs(v / st - Math.round(v / st)) > 1e-6 || v >= 24) return "";
+                  return st >= 1 ? hourTick(Math.round(v)) : hourLabel(v);
+                },
               },
             }
           : {
@@ -2333,21 +2462,20 @@
           config: {
             type: "line",
             data: { labels: today ? undefined : days.map((d) => d.label), datasets },
-            plugins: [crosshair, pinnedAxis],
+            plugins: [crosshair],
             options: {
               responsive: true,
               maintainAspectRatio: false,
               animation: false, // no redraw animation: less GPU/CPU work on every update
               interaction: { mode: "index", intersect: false },
-              layout: { padding: { top: 6, right: pin ? 48 : 0 } }, // room for the pinned scale at the far end
+              layout: { padding: { top: 6 } },
               plugins: {
-                pinnedAxis: { on: pin },
                 legend: { display: false }, // drawn above the chart as line samples
                 tooltip: {
                   filter: (it) => !it.dataset.band,
                   callbacks: {
                     title: (items) =>
-                      live ? new Date(items[0].parsed.x).toLocaleTimeString()
+                      live ? secLabel(items[0].parsed.x)
                       : today ? `${hourLabel(items[0].parsed.x)}${bm > 1 ? ` · ${bm} min avg` : ""}`
                       : items[0].label,
                     label: (it) => {
@@ -2378,40 +2506,23 @@
 
       function renderChart() {
         const today = currentTimeRange !== "week";
-        const live = isLiveTf();
-        const pts = live ? recentPoints : today ? todayPoints() : [];
+        const pts = chartPoints();
         const empty = today ? !pts.length : !weekDays().length;
         document.getElementById("chartEmpty").classList.toggle("hidden", !empty);
+        document.getElementById("chartHint").classList.toggle("hidden", !today || empty);
+        document.getElementById("chartBox").classList.toggle("zoomable", today);
+        if (!today || empty) document.getElementById("chartNowBtn").classList.add("hidden");
         renderTfBar();
         const { series, config } = buildTrendConfig();
         renderLegend(series);
-        renderPeak(series, pts);
+        renderPeak(series, visiblePoints(pts));
         if (chartInstance) chartInstance.destroy();
         chartInstance = null;
-        // 24 hourly labels need ~40 px each; narrower screens get a sideways-scrolling chart
-        document.getElementById("chartBox").style.minWidth = today && !live ? TODAY_CHART_MIN_W + "px" : "";
-        if (empty) {
-          document.getElementById("chartYAxis").classList.add("hidden");
-          pinnedAxisKey = "";
-          return;
-        }
+        if (empty) return;
         const ctx = document.getElementById("powerChartCanvas").getContext("2d");
         chartInstance = new Chart(ctx, config);
-        if (currentTimeRange === "today" && !live && scrollToNowPending) {
-          scrollToNowPending = false;
-          scrollChartToNow();
-        }
-      }
-
-      const TODAY_CHART_MIN_W = 960;
-      let scrollToNowPending = true; // on load and when switching back to Today
-      // On a scrolling (phone) chart, bring the current time into view
-      function scrollChartToNow() {
-        const sc = document.getElementById("chartScroll");
-        if (!chartInstance || sc.scrollWidth <= sc.clientWidth) return;
-        const now = new Date();
-        const x = chartInstance.scales.x.getPixelForValue(now.getHours() + now.getMinutes() / 60);
-        sc.scrollLeft = Math.max(0, x - sc.clientWidth * 0.75);
+        applyView(); // now that the plot width is known: tick spacing + "Now" button
+        chartInstance.update("none");
       }
 
       // Live mode: real per-day kWh totals computed by the server from its CSV logs
@@ -2511,9 +2622,9 @@
         if (!chartInstance) return renderChart();
         const fresh = buildTrendConfig().config;
         chartInstance.data.datasets.forEach((d, i) => (d.data = fresh.data.datasets[i].data));
-        if (isLiveTf()) Object.assign(chartInstance.options.scales.x, fresh.options.scales.x); // slide the 15 min window
+        applyView(); // when following, the window slides along with the new reading
         chartInstance.update("none");
-        if (isLiveTf()) renderPeak(tabSeries(), recentPoints);
+        renderPeak(tabSeries(), visiblePoints(chartPoints()));
       }
 
       // One short flash of the status LED when a new reading arrives (instead of pulsing forever).
@@ -2610,7 +2721,8 @@
         } catch (e) {}
         recentPoints = [];
         try {
-          (await (await fetch(API + "/api/recent", { cache: "no-store" })).json()).forEach(pushRecent);
+          const r = await (await fetch(API + "/api/recent", { cache: "no-store" })).json();
+          r.rows.forEach((row) => pushRecent(Object.fromEntries(r.keys.map((k, i) => [k, row[i]]))));
         } catch (e) {} // older server without /api/recent: Live fills up from the stream
         isSerialConnected = true;
         renderChart();
@@ -3011,7 +3123,9 @@
       };
       // Range pills: Today · 7 Days · (picked day, only shown while one is open)
       function setTimeRange(range) {
+        const changed = range !== currentTimeRange;
         currentTimeRange = range;
+        if (changed) resetView();
         const pill = "trend-range px-3 py-1.5 rounded-md text-xs font-medium ";
         [["today", "trendTodayBtn"], ["week", "trendWeekBtn"], ["day", "trendDayBtn"]].forEach(([r, id]) => {
           document.getElementById(id).className =
@@ -3022,7 +3136,7 @@
         renderChart();
       }
       document.getElementById("trendTodayBtn").onclick = () => {
-        scrollToNowPending = true;
+        resetView();
         setTimeRange("today");
       };
       document.getElementById("trendWeekBtn").onclick = () => setTimeRange("week");
@@ -3031,7 +3145,7 @@
       // Weekly Summary row -> that day's readings in the Power Trends chart
       async function openDay(date, label) {
         if (date === localDateStr(new Date())) {
-          scrollToNowPending = true;
+          resetView();
           setTimeRange("today");
         } else {
           try {
@@ -3063,7 +3177,7 @@
         btn.onclick = () => {
           currentTf = btn.dataset.tf;
           try { localStorage.setItem("pg-tf", currentTf); } catch (e) {}
-          scrollToNowPending = true;
+          resetView();
           renderChart();
         };
       });
@@ -3094,6 +3208,7 @@
       try { if (localStorage.getItem("pg-settings-open") === "1") setSettingsOpen(true); } catch (e) {}
       loadSettings();
       updateWeeklySummary();
+      resetView(); // default zoom for the remembered timeframe
       renderChart();
     </script>
   </body>

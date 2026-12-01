@@ -43,7 +43,9 @@ LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), 
 BUCKET_S = 30
 BAND_KEYS = ("pvPower", "loadPower", "batteryPower", "batteryVoltage")
 AVG_KEYS = ("gridPower", "solarToLoad", "batteryToLoad", "gridToLoad", "apparentPower")
-RECENT_S = 15 * 60  # raw readings kept in memory (not on disk) for the Live chart
+# Every raw reading since local midnight stays in memory (not on disk) for the Live chart:
+# ~17k readings a day at ~5 s. Lost on restart; the 30 s candles on disk are not.
+RECENT_MAX = 40000
 RECENT_KEYS = ("timestamp", "pvPower", "loadPower", "batteryPower", "batteryVoltage",
                "gridPower", "solarToLoad", "batteryToLoad", "gridToLoad")
 CSV_KEYS = ["timestamp", "pvPower", "pvVoltage", "pvCurrent", "loadPower", "apparentPower",
@@ -657,7 +659,7 @@ class Inverter:
         self.ok = self.bad = 0
         self.history = deque(maxlen=2880)  # 24 h of 30 s candles
         self.bucket, self.bucket_end = [], 0.0  # readings of the candle being built
-        self.recent = deque()  # (time, reading) of the last RECENT_S seconds, for the Live chart
+        self.recent = deque(maxlen=RECENT_MAX)  # (time, [RECENT_KEYS values]) since midnight, for the Live chart
         self._csv_checked = None  # day file whose header is known to match CSV_KEYS
         self.raw_log = deque(maxlen=30)
         # Warnings (QPIWS) + event log
@@ -794,9 +796,10 @@ class Inverter:
                                 self.latest = m
                                 self.ok += 1
                                 now = time.time()
-                                self.recent.append((now, {k: m.get(k) for k in RECENT_KEYS}))
-                                while self.recent and self.recent[0][0] < now - RECENT_S:
+                                midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                                while self.recent and self.recent[0][0] < midnight:
                                     self.recent.popleft()
+                                self.recent.append((now, [m.get(k) for k in RECENT_KEYS]))
                                 # Candles close on the wall clock (:00 / :30), so rows line up across restarts
                                 if self.bucket and now >= self.bucket_end:
                                     row = aggregate(self.bucket)
@@ -1201,9 +1204,10 @@ def make_handler(inv: Inverter, auth: Auth):
                 with inv.lock:
                     return self._json(list(inv.history))
             if p == "/api/recent":
-                # Raw readings of the last 15 min (memory only), for the Live chart
+                # Today's raw readings (memory only), for the Live chart. Compact: one list per reading.
                 with inv.lock:
-                    return self._json([r for _, r in inv.recent])
+                    rows = [r for _, r in inv.recent]
+                return self._json({"keys": list(RECENT_KEYS), "rows": rows})
             if p == "/api/raw":
                 return self._json({"last": inv.last_raw, "log": list(inv.raw_log)})
             if p == "/api/stream":

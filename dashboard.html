@@ -95,6 +95,10 @@
       #settingsGroups > section { break-inside: avoid; margin-bottom: 1rem; }
       #settingsGroups > .set-note { column-span: all; margin-bottom: 1rem; }
       @media (min-width: 1024px) { #settingsGroups { columns: 2; column-gap: 2rem; } }
+      .week-nav { min-width: 1.9rem; height: 1.9rem; border-radius: 0.45rem; border: 1px solid rgba(148, 163, 184, 0.35); opacity: 0.85; }
+      .week-nav:hover:not(:disabled) { opacity: 1; }
+      .week-nav:disabled { opacity: 0.3; cursor: default; }
+      html[data-theme^="eco"] .week-nav { border-color: var(--ink); }
       .set-row .set-help { display: block; font-size: 11px; line-height: 1.35; opacity: 0.6; margin-top: 0.1rem; }
       .set-row.set-off .set-label, .set-row.set-off .set-val { opacity: 0.45; }
       .set-row .set-val { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
@@ -1621,6 +1625,17 @@
             >-- kWh total solar</span
           >
         </div>
+        <!-- Pages of 7 days, newest first; the "7 Days" chart shows the same week -->
+        <div id="weekPager" class="hidden mt-3 flex items-center gap-2 text-xs">
+          <button id="weekPrev" class="week-nav" type="button" aria-label="Previous 7 days" title="Previous 7 days">
+            <i class="fas fa-chevron-left"></i>
+          </button>
+          <span id="weekRange" class="font-medium tabular-nums text-center min-w-[9.5rem]"></span>
+          <button id="weekNext" class="week-nav" type="button" aria-label="Next 7 days" title="Next 7 days">
+            <i class="fas fa-chevron-right"></i>
+          </button>
+          <button id="weekLatest" class="week-nav hidden ml-1 px-2" type="button" title="Back to the last 7 days">Latest</button>
+        </div>
         <div class="overflow-x-auto mt-3">
           <table class="w-full text-xs" id="summaryTable">
             <thead>
@@ -2107,12 +2122,14 @@
         const t = p.timestamp instanceof Date ? p.timestamp : new Date(p.timestamp);
         return t.getHours() + t.getMinutes() / 60 + t.getSeconds() / 3600;
       };
+      // Chart times are always 24 h ("09:08", "13:00"), whatever the browser's locale
+      const H24 = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
       const hourLabel = (h) => {
         const d = new Date(2000, 0, 1, Math.floor(h), Math.round((h % 1) * 60));
-        return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        return d.toLocaleTimeString([], H24);
       };
-      // Axis label for a whole hour: "12 AM", "1 AM" … "11 PM" (or "00"…"23" in 24 h locales)
-      const hourTick = (h) => new Date(2000, 0, 1, h).toLocaleTimeString([], { hour: "numeric" });
+      // Axis label for a whole hour: "00:00" … "23:00"
+      const hourTick = (h) => new Date(2000, 0, 1, h).toLocaleTimeString([], H24);
 
       // A past day picked in the Weekly Summary: { date: "YYYY-MM-DD", label, points }
       let pickedDay = null;
@@ -2286,7 +2303,8 @@
         const want = Math.max(3, px / 90);
         return [1, 2, 5, 10, 15, 30, 60, 120, 180, 360].map((m) => m / 60).find((st) => span / st <= want) || 6;
       }
-      const secLabel = (h) => new Date(2000, 0, 1, 0, 0, Math.round(h * 3600)).toLocaleTimeString();
+      const secLabel = (h) =>
+        new Date(2000, 0, 1, 0, 0, Math.round(h * 3600)).toLocaleTimeString([], { ...H24, second: "2-digit" });
       function applyView(chart = chartInstance) {
         if (!chart || !zoomable()) return;
         const [a, b] = viewRange();
@@ -2576,13 +2594,46 @@
       }
 
       // Live mode: real per-day kWh totals computed by the server from its CSV logs
+      // Weekly Summary page: the 7 days ending on weekEnd ("YYYY-MM-DD"), or null = the latest 7 days
+      let weekEnd = null;
+      let weekPage = null; // last /api/days answer: { days, end, today, oldest }
+      const addDays = (ymd, n) => {
+        const d = new Date(ymd + "T12:00");
+        d.setDate(d.getDate() + n);
+        return localDateStr(d);
+      };
+      const shortDate = (ymd) => new Date(ymd + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" });
+      function renderWeekPager() {
+        const pager = document.getElementById("weekPager");
+        if (currentMode !== "serial" || !weekPage) return pager.classList.add("hidden");
+        const { end, today, oldest } = weekPage;
+        const start = addDays(end, -6);
+        document.getElementById("weekRange").textContent = `${shortDate(start)} – ${shortDate(end)}`;
+        document.getElementById("weekPrev").disabled = !oldest || start <= oldest;
+        document.getElementById("weekNext").disabled = end >= today;
+        document.getElementById("weekLatest").classList.toggle("hidden", end >= today);
+        pager.classList.remove("hidden");
+      }
+      function goWeek(end) {
+        weekEnd = end && weekPage && end >= weekPage.today ? null : end;
+        updateLiveWeeklySummary();
+      }
+      document.getElementById("weekPrev").onclick = () => weekPage && goWeek(addDays(weekPage.end, -7));
+      document.getElementById("weekNext").onclick = () => weekPage && goWeek(addDays(weekPage.end, 7));
+      document.getElementById("weekLatest").onclick = () => goWeek(null);
+
       async function updateLiveWeeklySummary() {
         const tbody = document.getElementById("summaryTbody");
         try {
-          const days = await (await fetch(API + "/api/days", { cache: "no-store" })).json();
+          const r = await (await fetch(API + "/api/days" + (weekEnd ? `?end=${weekEnd}` : ""), { cache: "no-store" })).json();
+          const days = Array.isArray(r) ? r : r.days || []; // older server: a plain list of the last 7 days
+          weekPage = Array.isArray(r) ? null : r;
+          renderWeekPager();
           if (!days.length) {
-            tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-gray-500">No logged days yet</td></tr>';
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-gray-500">${weekPage?.oldest ? "Nothing logged in these 7 days" : "No logged days yet"}</td></tr>`;
             document.getElementById("weekTotalSpan").innerHTML = "-- kWh total solar";
+            liveDays = [];
+            if (currentTimeRange === "week") renderChart();
             return;
           }
           liveDays = days;
@@ -2609,6 +2660,7 @@
           if (!weeklyTimer) weeklyTimer = setInterval(() => currentMode === "serial" && updateLiveWeeklySummary(), 300000);
           return;
         }
+        document.getElementById("weekPager").classList.add("hidden"); // demo: one made-up week
         let weekData = getWeekData();
         let dailyMap = new Map();
         weekData.forEach((p) => {

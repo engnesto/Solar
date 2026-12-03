@@ -1454,7 +1454,18 @@ def make_handler(inv: Inverter, auth: Auth):
                 with inv.lock:
                     return self._json(list(inv.events))
             if p == "/api/days":
-                return self._json(daily_energy(7))
+                # One page (7 days) of the Weekly Summary, e.g. /api/days?end=2026-11-26 (default: today)
+                from datetime import date
+                from urllib.parse import parse_qs, urlparse
+                q = parse_qs(urlparse(self.path).query).get("end", [""])[0]
+                today = datetime.now().date()
+                try:
+                    end = min(date.fromisoformat(q), today) if q else today
+                except ValueError:
+                    return self._json({"error": "end must be YYYY-MM-DD"})
+                oldest = min((d for kind, d, _ in log_files() if kind == "candles"), default=None)
+                return self._json({"days": daily_energy(7, end), "end": f"{end:%Y-%m-%d}",
+                                   "today": f"{today:%Y-%m-%d}", "oldest": oldest})
             if p == "/api/day":
                 # One logged day's readings, e.g. /api/day?date=2026-11-25
                 from urllib.parse import parse_qs, urlparse
@@ -1482,13 +1493,14 @@ def make_handler(inv: Inverter, auth: Auth):
     return H
 
 
-def daily_energy(days=7):
-    """Per-day kWh totals from the CSV logs (integrates each power column over time)."""
+def daily_energy(days=7, end=None):
+    """Per-day kWh totals from the CSV logs (integrates each power column over time),
+    for the `days` days ending on `end` (a date; default today). Days with no log are left out."""
     from datetime import timedelta
     out = []
-    today = datetime.now().date()
+    end = end or datetime.now().date()
     for i in range(days - 1, -1, -1):
-        day = today - timedelta(days=i)
+        day = end - timedelta(days=i)
         path = day_log_path(day)
         if not os.path.exists(path):
             continue

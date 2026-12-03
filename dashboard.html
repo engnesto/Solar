@@ -91,6 +91,10 @@
       .set-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 0.75rem;
                  padding: 0.4rem 0; border-bottom: 1px solid rgba(148, 163, 184, 0.15); font-size: 13px; }
       .set-row .set-label { min-width: 0; flex: 1 1 12rem; }
+      /* Settings groups flow down two columns on desktop (no row gaps under short groups) */
+      #settingsGroups > section { break-inside: avoid; margin-bottom: 1rem; }
+      #settingsGroups > .set-note { column-span: all; margin-bottom: 1rem; }
+      @media (min-width: 1024px) { #settingsGroups { columns: 2; column-gap: 2rem; } }
       .set-row .set-help { display: block; font-size: 11px; line-height: 1.35; opacity: 0.6; margin-top: 0.1rem; }
       .set-row.set-off .set-label, .set-row.set-off .set-val { opacity: 0.45; }
       .set-row .set-val { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
@@ -1535,7 +1539,7 @@
         <div id="settingsBody" class="hidden mt-3 space-y-4">
           <div id="settingsLockBar" class="flex items-center gap-3 text-xs"></div>
           <div id="settingsMsg" class="hidden text-xs"></div>
-          <div id="settingsGroups" class="grid grid-cols-1 lg:grid-cols-2 gap-x-8 gap-y-4"></div>
+          <div id="settingsGroups"></div>
           <div id="settingsFoot" class="text-[11px] text-gray-500"></div>
         </div>
       </div>
@@ -3046,7 +3050,7 @@
         }
         // Rows, by group (inverter groups only when its settings could be read)
         const reason = !v.available
-          ? `<div class="text-sm text-gray-400 lg:col-span-2"><i class="fas fa-info-circle mr-1"></i>${esc(v.reason)}</div>`
+          ? `<div class="set-note text-sm text-gray-400"><i class="fas fa-info-circle mr-1"></i>${esc(v.reason)}</div>`
           : "";
         groups.innerHTML = reason + (!vals
           ? ""

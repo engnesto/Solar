@@ -9,9 +9,10 @@
     <title>PowerGray · PowerWatch · MPS 5KVA-60 Inverter Dashboard</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <meta name="theme-color" content="#0b1418" />
-    <!-- Tailwind + Font Awesome + Chart.js + fonts: all served locally from vendor/ so the page works offline -->
+    <!-- Tailwind + Font Awesome + Chart.js + SweetAlert2 + fonts: all served locally from vendor/ so the page works offline -->
     <script src="vendor/js/tailwind-3.4.17.js"></script>
     <script src="vendor/js/chart-4.4.0.umd.min.js"></script>
+    <script src="vendor/js/sweetalert2-11.14.5.all.min.js"></script>
     <link rel="stylesheet" href="vendor/css/fontawesome-all.min.css" />
     <style>
       @font-face {
@@ -62,6 +63,30 @@
       #summaryTable th:first-child, #summaryTable td:first-child { padding-left: 0; }
       #summaryTable th { font-weight: 600; line-height: 1.15; vertical-align: bottom; }
       #summaryTable th small { display: block; font-weight: 400; opacity: 0.7; }
+      /* Confirm dialogs (SweetAlert2), in the page's theme */
+      .swal2-container.pg-dialog { --dlg-bg: #0f1b21; --dlg-ink: #e5e7eb; --dlg-muted: #9ca3af; --dlg-line: rgba(148, 163, 184, 0.25);
+        --dlg-ok: #047857; --dlg-ok-ink: #fff; --dlg-danger: #b91c1c; --dlg-warn-bg: rgba(245, 158, 11, 0.12); --dlg-warn: #fbbf24; }
+      html[data-theme="light"] .swal2-container.pg-dialog { --dlg-bg: #fff; --dlg-ink: #111827; --dlg-muted: #6b7280; --dlg-line: #e5e7eb;
+        --dlg-warn-bg: #fef3c7; --dlg-warn: #92400e; }
+      html[data-theme^="eco"] .swal2-container.pg-dialog { --dlg-bg: var(--lcd-hi); --dlg-ink: var(--ink); --dlg-muted: var(--ink-2);
+        --dlg-line: var(--ink); --dlg-ok: var(--ink); --dlg-ok-ink: var(--lcd); --dlg-danger: var(--ink); --dlg-warn-bg: var(--ghost); --dlg-warn: var(--ink); }
+      .pg-dialog.swal2-backdrop-show { background: rgba(0, 0, 0, 0.55); }
+      .pg-dialog .swal2-popup { background: var(--dlg-bg); color: var(--dlg-ink); border: 1px solid var(--dlg-line);
+        border-radius: 0.9rem; width: min(26rem, calc(100vw - 2rem)); padding: 1.25rem 1.25rem 1rem; font-family: inherit; }
+      html[data-theme^="eco"] .pg-dialog .swal2-popup { border-width: 2px; border-radius: 0.5rem; }
+      .pg-dialog .swal2-title { color: var(--dlg-ink); font-size: 1.05rem; font-weight: 600; padding: 0; text-align: left; }
+      .pg-dialog .swal2-html-container { color: var(--dlg-muted); font-size: 0.85rem; line-height: 1.5; margin: 0.6rem 0 0; padding: 0; text-align: left; }
+      .pg-dialog .dlg-change { color: var(--dlg-ink); font-variant-numeric: tabular-nums; }
+      .pg-dialog .dlg-change b { font-weight: 600; }
+      .pg-dialog .dlg-warn { display: flex; gap: 0.5rem; margin-top: 0.75rem; padding: 0.55rem 0.7rem; border-radius: 0.5rem;
+        background: var(--dlg-warn-bg); color: var(--dlg-warn); }
+      .pg-dialog .dlg-warn i { margin-top: 0.2rem; }
+      .pg-dialog .swal2-actions { justify-content: flex-end; gap: 0.5rem; margin: 1.1rem 0 0; width: 100%; }
+      .pg-dialog .dlg-btn { border-radius: 0.5rem; padding: 0.4rem 0.95rem; font-size: 0.85rem; font-weight: 600; }
+      .pg-dialog .dlg-ok { background: var(--dlg-ok); color: var(--dlg-ok-ink); }
+      .pg-dialog .dlg-ok.dlg-danger { background: var(--dlg-danger); color: var(--dlg-ok-ink); }
+      .pg-dialog .dlg-cancel { border: 1px solid var(--dlg-line); color: var(--dlg-ink); background: transparent; }
+      .pg-dialog .dlg-btn:focus-visible { outline: 2px solid var(--dlg-ink); outline-offset: 2px; }
       /* Inverter settings card */
       .set-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 0.75rem;
                  padding: 0.4rem 0; border-bottom: 1px solid rgba(148, 163, 184, 0.15); font-size: 13px; }
@@ -3104,6 +3129,27 @@
         try { data = await r.json(); } catch (e) {}
         return { status: r.status, data };
       }
+      // Themed confirm dialog (SweetAlert2); falls back to the browser's confirm() if it didn't load.
+      // { title, change: [from, to] (optional), text, warn, confirm, danger } -> Promise<boolean>
+      async function askConfirm({ title, change, text, warn, confirm: okText = "Apply", danger = false }) {
+        if (!window.Swal) {
+          const from = change ? `\nfrom ${change[0]} to ${change[1]}` : "";
+          return window.confirm(`${title}${from}${text ? `\n\n${text}` : ""}${warn ? `\n\n${warn}` : ""}`);
+        }
+        const html =
+          (change ? `<div class="dlg-change">${esc(change[0])} <i class="fas fa-arrow-right mx-1 opacity-60"></i> <b>${esc(change[1])}</b></div>` : "") +
+          (text ? `<div class="${change ? "mt-2" : ""}">${esc(text)}</div>` : "") +
+          (warn ? `<div class="dlg-warn"><i class="fas fa-exclamation-triangle"></i><span>${esc(warn)}</span></div>` : "");
+        const r = await Swal.fire({
+          title, html, showCancelButton: true, focusCancel: true, reverseButtons: true,
+          confirmButtonText: okText, cancelButtonText: "Cancel",
+          buttonsStyling: false, returnFocus: true, heightAuto: false,
+          showClass: { popup: "" }, hideClass: { popup: "" }, // no animation: instant like the rest of the page
+          customClass: { container: "pg-dialog", confirmButton: `dlg-btn dlg-ok${danger ? " dlg-danger" : ""}`, cancelButton: "dlg-btn dlg-cancel" },
+        });
+        return r.isConfirmed;
+      }
+
       function setSettingsMsg(text, isErr) {
         const el = document.getElementById("settingsMsg");
         el.textContent = text || "";
@@ -3135,7 +3181,11 @@
             return renderSettings();
           }
           const what = STORE_ROWS.find((r) => r[0] === key)[2];
-          if (value && !confirm(`${what}: keep ${keepText(value).toLowerCase()}?\n\nDays older than that are deleted now, and every day from now on. This cannot be undone.`)) return;
+          if (value && !(await askConfirm({
+            title: what, change: [keepText(old), keepText(value)],
+            warn: "Anything older is deleted now, and every day from now on. This cannot be undone.",
+            confirm: "Delete old data", danger: true,
+          }))) return;
           sbtn.disabled = true;
           const { status, data } = await postJson("/api/storage", { key, value });
           if (data.settings) settingsView = data.settings;
@@ -3160,12 +3210,12 @@
           settingsRowStatus[key] = { cls: "", text: "Already set to that" };
           return renderSettings();
         }
-        const warn = def.warn
-          ? `\n\n${def.warn}`
-          : def.kind === "volts"
-          ? "\n\nWrong battery voltages can damage the battery. Check the values against your battery's datasheet."
-          : "";
-        if (!confirm(`Change "${def.label}"\nfrom ${settingText(def, old)} to ${settingText(def, value)}?${warn}`)) return;
+        const warn = def.warn ||
+          (def.kind === "volts" ? "Wrong battery voltages can damage the battery. Check the values against your battery's datasheet." : "");
+        if (!(await askConfirm({
+          title: def.label, change: [settingText(def, old), settingText(def, value)],
+          text: "This is sent straight to the inverter.", warn, confirm: "Apply", danger: !!def.warn,
+        }))) return;
         document.querySelectorAll(".set-apply").forEach((b) => (b.disabled = true));
         btn.textContent = "Sending…";
         const { status, data } = await postJson("/api/settings", { key, value });

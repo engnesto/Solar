@@ -152,6 +152,11 @@
         font-family: "JetBrains Mono", monospace;
         font-size: 11px;
       }
+      /* Scrollbars in the theme's colours: thin thumb, no white track */
+      html { scrollbar-color: rgba(148, 163, 184, 0.4) transparent; }
+      html[data-theme="light"] { scrollbar-color: #c3c9d1 transparent; }
+      html[data-theme^="eco"] { scrollbar-color: var(--ink) var(--ghost); }
+      body * { scrollbar-width: thin; }
       .raw-monitor::-webkit-scrollbar {
         width: 6px;
       }
@@ -3047,6 +3052,7 @@
       const STORE_ROWS = [
         ["rawDays", "raw", "Raw readings (every ~5 s)", "Live chart"],
         ["candleDays", "candles", "30 s history", "1m–1h charts and the Weekly Summary"],
+        ["eventDays", "events", "Alert & event history", "History button"],
       ];
       const keepText = (d) =>
         !d ? "Keep forever" : d % 365 === 0 ? `${d / 365} year${d > 365 ? "s" : ""}` : `${d} days`;
@@ -3054,9 +3060,12 @@
         if (!st) return "";
         const rows = STORE_ROWS.map(([key, kind, label, used]) => {
           const u = st.usage[kind], v = st.retention[key];
-          const use = u.days
-            ? `${u.days} day${u.days === 1 ? "" : "s"} · ${u.mb} MB · since ${new Date(u.oldest + "T00:00").toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`
-            : "nothing stored yet";
+          const unit = kind === "events" ? "event" : "day";
+          const mb = u.mb < 0.1 ? "<0.1 MB" : `${u.mb.toFixed(1)} MB`;
+          const since = u.oldest
+            ? ` · since ${new Date(u.oldest + "T00:00").toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`
+            : "";
+          const use = u.days ? `${u.days} ${unit}${u.days === 1 ? "" : "s"} · ${mb}${since}` : "nothing stored yet";
           const ctl = unlocked
             ? `<span class="set-ctl"><select id="store-${key}">${st.choices[key]
                 .map((d) => `<option value="${d}"${d === v ? " selected" : ""}>${keepText(d)}</option>`).join("")}</select>` +
@@ -3131,7 +3140,7 @@
             return loadSettings();
           }
           settingsRowStatus[key] = data.ok
-            ? { cls: "ok", text: `✓ Saved${data.removed ? ` · ${data.removed} old file${data.removed === 1 ? "" : "s"} deleted` : ""}` }
+            ? { cls: "ok", text: `✓ Saved${data.removed ? ` · ${data.removed} old ${key === "eventDays" ? "event" : "file"}${data.removed === 1 ? "" : "s"} deleted` : ""}` }
             : { cls: "err", text: data.error || "Could not save" };
           return renderSettings();
         }

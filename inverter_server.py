@@ -921,7 +921,7 @@ class Inverter:
             os.makedirs(LOG_DIR, exist_ok=True)
             path = os.path.join(LOG_DIR, EVENTS_FILE)
             new = not os.path.exists(path)
-            with open(path, "a", newline="") as fh:
+            with events_file_lock, open(path, "a", newline="") as fh:
                 w = csv.DictWriter(fh, fieldnames=EVENT_KEYS)
                 if new:
                     w.writeheader()
@@ -987,6 +987,7 @@ class Inverter:
 
 
 EVENTS_FILE = "events.csv"
+events_file_lock = threading.Lock()  # appends vs. the retention rewrite
 EVENT_KEYS = ["timestamp", "event", "kind", "code", "key", "text"]
 
 
@@ -997,6 +998,7 @@ CONFIG_FILE = os.path.join(os.path.dirname(LOG_DIR), "config.json")
 RETENTION = {  # key -> (allowed day counts, which files)
     "rawDays": ((0, 7, 30, 90, 180, 365), "raw"),
     "candleDays": ((0, 90, 180, 365, 730, 1825), "candles"),
+    "eventDays": ((0, 90, 180, 365, 730, 1825), "events"),  # rows of events.csv, not daily files
 }
 PRUNE_EVERY = 6 * 3600
 _LOG_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})(-raw)?\.csv")
@@ -1037,8 +1039,16 @@ def log_files():
 
 
 def log_usage():
-    """Per kind: number of days, total MB and the oldest day on disk."""
-    out = {k: {"days": 0, "mb": 0.0, "oldest": None} for k in ("raw", "candles")}
+    """Per kind: number of days (events: number of events), total MB and the oldest day on disk."""
+    out = {k: {"days": 0, "mb": 0.0, "oldest": None} for k in ("raw", "candles", "events")}
+    path = os.path.join(LOG_DIR, EVENTS_FILE)
+    try:
+        with events_file_lock, open(path, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        out["events"].update(days=len(rows), mb=os.path.getsize(path) / 1e6,
+                             oldest=min((r["timestamp"][:10] for r in rows if r.get("timestamp")), default=None))
+    except OSError:
+        pass
     for kind, day, path in log_files():
         u = out[kind]
         try:
@@ -1048,8 +1058,34 @@ def log_usage():
         u["days"] += 1
         u["oldest"] = min(u["oldest"] or day, day)
     for u in out.values():
-        u["mb"] = round(u["mb"], 1)
+        u["mb"] = round(u["mb"], 2)
     return out
+
+
+def prune_events(days):
+    """Drop events.csv rows older than `days` days (0 = keep all). Returns how many were dropped."""
+    from datetime import timedelta
+    if not days:
+        return 0
+    cutoff = f"{datetime.now().date() - timedelta(days=days):%Y-%m-%d}"
+    path = os.path.join(LOG_DIR, EVENTS_FILE)
+    with events_file_lock:
+        try:
+            with open(path, newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except OSError:
+            return 0
+        keep = [r for r in rows if str(r.get("timestamp", ""))[:10] >= cutoff]
+        if len(keep) == len(rows):
+            return 0
+        tmp = path + ".tmp"
+        with open(tmp, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=EVENT_KEYS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(keep)
+        os.replace(tmp, path)
+    print(f"Log retention: deleted {len(rows) - len(keep)} old event(s)")
+    return len(rows) - len(keep)
 
 
 def prune_logs():
@@ -1059,6 +1095,7 @@ def prune_logs():
         cfg = dict(CONFIG)
     today = datetime.now().date()
     removed = 0
+    removed_events = prune_events(cfg["eventDays"])
     for kind, day, path in list(log_files()):
         days = next(cfg[k] for k, (_, kd) in RETENTION.items() if kd == kind)
         if not days or day >= f"{today - timedelta(days=days):%Y-%m-%d}":
@@ -1077,7 +1114,7 @@ def prune_logs():
                 pass
     if removed:
         print(f"Log retention: deleted {removed} old daily log file(s)")
-    return removed
+    return removed + removed_events
 
 
 def prune_forever():
@@ -1310,10 +1347,13 @@ def make_handler(inv: Inverter, auth: Auth):
                     except OSError as e:
                         CONFIG[key] = old
                         return self._json({"error": f"Could not save: {e}"}, 500, cors=False)
-                what = "Raw readings" if key == "rawDays" else "30 s history"
+                what = {"rawDays": "Raw readings", "candleDays": "30 s history"}.get(key, "Event history")
                 txt = lambda d: f"{d} days" if d else "keep forever"
                 inv.add_event("start", "setting", None, key, f"{what} retention: {txt(old)} → {txt(value)}")
                 removed = prune_logs()
+                if key == "eventDays" and removed:
+                    with inv.lock:  # the History list in memory drops them too
+                        inv.events = deque(load_events(200), maxlen=200)
                 print(f"retention {key} {old} -> {value} from {self.client_address[0]}: {removed} file(s) deleted")
                 return self._json({"ok": True, "removed": removed, "settings": self._settings_view()}, cors=False)
             if p == "/api/settings":

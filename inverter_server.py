@@ -990,6 +990,111 @@ EVENTS_FILE = "events.csv"
 EVENT_KEYS = ["timestamp", "event", "kind", "code", "key", "text"]
 
 
+# ---------------------------------------------------------------- log retention
+
+# Next to the logs folder, like auth.json. Retention is in days; 0 = keep forever (the default).
+CONFIG_FILE = os.path.join(os.path.dirname(LOG_DIR), "config.json")
+RETENTION = {  # key -> (allowed day counts, which files)
+    "rawDays": ((0, 7, 30, 90, 180, 365), "raw"),
+    "candleDays": ((0, 90, 180, 365, 730, 1825), "candles"),
+}
+PRUNE_EVERY = 6 * 3600
+_LOG_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})(-raw)?\.csv")
+config_lock = threading.Lock()
+
+
+def load_config():
+    cfg = {k: 0 for k in RETENTION}
+    try:
+        with open(CONFIG_FILE) as fh:
+            data = json.load(fh)
+        for k, (allowed, _) in RETENTION.items():
+            if data.get(k) in allowed:
+                cfg[k] = data[k]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+CONFIG = load_config()
+
+
+def log_files():
+    """(kind, date string, path) for every daily log; kind is "raw" or "candles"."""
+    for root, _dirs, files in os.walk(LOG_DIR):
+        for name in files:
+            m = _LOG_FILE.fullmatch(name)
+            if m:
+                yield ("raw" if m.group(2) else "candles"), m.group(1), os.path.join(root, name)
+
+
+def log_usage():
+    """Per kind: number of days, total MB and the oldest day on disk."""
+    out = {k: {"days": 0, "mb": 0.0, "oldest": None} for k in ("raw", "candles")}
+    for kind, day, path in log_files():
+        u = out[kind]
+        try:
+            u["mb"] += os.path.getsize(path) / 1e6
+        except OSError:
+            continue
+        u["days"] += 1
+        u["oldest"] = min(u["oldest"] or day, day)
+    for u in out.values():
+        u["mb"] = round(u["mb"], 1)
+    return out
+
+
+def prune_logs():
+    """Delete daily logs older than their retention (today's files are never touched)."""
+    from datetime import timedelta
+    with config_lock:
+        cfg = dict(CONFIG)
+    today = datetime.now().date()
+    removed = 0
+    for kind, day, path in list(log_files()):
+        days = next(cfg[k] for k, (_, kd) in RETENTION.items() if kd == kind)
+        if not days or day >= f"{today - timedelta(days=days):%Y-%m-%d}":
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError as e:
+            print(f"Could not delete old log {path}: {e}")
+    # drop month / year folders that are now empty
+    for root, dirs, files in os.walk(LOG_DIR, topdown=False):
+        if root != LOG_DIR and not dirs and not files:
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    if removed:
+        print(f"Log retention: deleted {removed} old daily log file(s)")
+    return removed
+
+
+def prune_forever():
+    while True:
+        try:
+            prune_logs()
+        except Exception as e:  # never let housekeeping take the server down
+            print(f"Log retention check failed: {e!r}")
+        time.sleep(PRUNE_EVERY)
+
+
+def storage_view():
+    with config_lock:
+        cfg = dict(CONFIG)
+    return {"retention": cfg, "choices": {k: list(a) for k, (a, _) in RETENTION.items()}, "usage": log_usage()}
+
+
 # ---------------------------------------------------------------- auth (settings changes only)
 
 # Next to the logs folder: %LOCALAPPDATA%\PowerGray\auth.json or ~/PowerGray/auth.json
@@ -1170,6 +1275,7 @@ def make_handler(inv: Inverter, auth: Auth):
                 "batteryTypes": BATTERY_TYPES,
                 "inputRanges": INPUT_RANGES,
                 "defs": setting_defs_public(),
+                "storage": storage_view(),
             }
 
         def do_POST(self):
@@ -1189,6 +1295,27 @@ def make_handler(inv: Inverter, auth: Auth):
                 auth.logout(self._token())
                 return self._json({"ok": True}, cors=False,
                                   cookie="pg_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            if p == "/api/storage":
+                # Log retention (deletes data, so it needs the settings password too)
+                if not auth.check(self._token()):
+                    return self._json({"error": "Please unlock settings first"}, 401, cors=False)
+                key, value = body.get("key"), body.get("value")
+                if key not in RETENTION or isinstance(value, bool) or value not in RETENTION[key][0]:
+                    return self._json({"error": "invalid retention"}, 400, cors=False)
+                with config_lock:
+                    old = CONFIG[key]
+                    CONFIG[key] = value
+                    try:
+                        save_config(CONFIG)
+                    except OSError as e:
+                        CONFIG[key] = old
+                        return self._json({"error": f"Could not save: {e}"}, 500, cors=False)
+                what = "Raw readings" if key == "rawDays" else "30 s history"
+                txt = lambda d: f"{d} days" if d else "keep forever"
+                inv.add_event("start", "setting", None, key, f"{what} retention: {txt(old)} → {txt(value)}")
+                removed = prune_logs()
+                print(f"retention {key} {old} -> {value} from {self.client_address[0]}: {removed} file(s) deleted")
+                return self._json({"ok": True, "removed": removed, "settings": self._settings_view()}, cors=False)
             if p == "/api/settings":
                 if not auth.check(self._token()):
                     return self._json({"error": "Please unlock settings first"}, 401, cors=False)
@@ -1400,6 +1527,7 @@ if __name__ == "__main__":
     inv = Inverter(a.port, a.rs232, a.interval)
     load_today_history(inv)
     threading.Thread(target=inv.run, daemon=True).start()
+    threading.Thread(target=prune_forever, daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True  # open live streams don't block Ctrl+C
     auth = Auth()
     if not auth.password_set:

@@ -396,6 +396,7 @@ def parse_qpiws(text: str, length: int):
 OUTPUT_PRIORITY = {"0": "Utility first", "1": "Solar first", "2": "SBU (solar → battery → utility)"}
 BATTERY_TYPES = {"0": "AGM", "1": "Flooded", "2": "User-defined"}
 INPUT_RANGES = {"0": "Appliance (90–280 V)", "1": "UPS (170–280 V)"}
+OUTPUT_FREQS = {"50": "50 Hz", "60": "60 Hz"}
 # QFLAG letters -> (key, label). Changed with PE<letter> (enable) / PD<letter> (disable).
 FLAG_DEFS = {
     "a": ("buzzer", "Buzzer"),
@@ -419,6 +420,7 @@ def parse_qpiri(text: str):
         return {
             "ratedVA": int(f[5]),
             "ratedW": int(f[6]),
+            "outputFreq": str(int(float(f[3]))),  # program 09: AC output frequency (50 / 60)
             "batteryRatedV": float(f[7]),
             "batteryRechargeV": float(f[8]),     # back to grid below this (SBU / solar first)
             "batteryCutoffV": float(f[9]),       # low-battery shutdown
@@ -462,21 +464,35 @@ SETTING_DEFS = {
                        "options": OUTPUT_PRIORITY, "cmd": lambda v: f"POP0{v}"},
     "chargerPriority": {"label": "Charger source priority", "group": "Priorities", "kind": "choice",
                         "options": CHARGER_PRIORITY, "cmd": lambda v: f"PCP0{v}"},
+    "inputRange": {"label": "AC input voltage range", "group": "Grid & output", "kind": "choice",
+                   "options": INPUT_RANGES, "cmd": lambda v: f"PGR0{v}",
+                   "help": "Appliance: accepts a weak grid or a generator, switches over a little slower. "
+                           "UPS: narrower range, switches to battery faster (for PCs and sensitive gear)."},
+    "outputFreq": {"label": "Output frequency", "group": "Grid & output", "kind": "choice",
+                   "options": OUTPUT_FREQS, "cmd": lambda v: f"F{v}",
+                   "help": "Must match what your appliances are made for (50 Hz here). Program 09.",
+                   "warn": "The wrong frequency can damage motors, pumps, fridges and clocks. "
+                           "Only change this if you know your appliances need it."},
     "maxChargeCurrent": {"label": "Max charging current (solar + grid)", "group": "Charging", "kind": "amps",
                          "list": "chargeOptions",
                          "cmd": lambda v: f"MCHGC0{v:02d}" if v < 100 else f"MNCHGC0{v:03d}"},
     "maxAcChargeCurrent": {"label": "Max grid charging current", "group": "Charging", "kind": "amps",
                            "list": "acChargeOptions", "cmd": lambda v: f"MUCHGC{v:03d}"},
+    "batteryType": {"label": "Battery type", "group": "Battery voltages", "kind": "choice",
+                    "options": BATTERY_TYPES, "cmd": lambda v: f"PBT0{v}",
+                    "help": "Bulk, float and cut-off can only be changed with User-defined.",
+                    "warn": "The inverter switches to that type's own charging voltages "
+                            "(except User-defined, which uses the values below). Check them afterwards."},
     "batteryRechargeV": {"label": "Back to grid below", "group": "Battery voltages", "kind": "volts",
                          "min": 44.0, "max": 51.0, "cmd": volt_cmd("PBCV")},
     "batteryRedischargeV": {"label": "Back to battery above (0 = when full)", "group": "Battery voltages",
                             "kind": "volts", "min": 48.0, "max": 58.0, "allowZero": True, "cmd": volt_cmd("PBDV")},
     "batteryCutoffV": {"label": "Low-battery cut-off", "group": "Battery voltages", "kind": "volts",
-                       "min": 40.0, "max": 48.0, "cmd": volt_cmd("PSDV")},
+                       "min": 40.0, "max": 48.0, "cmd": volt_cmd("PSDV"), "userBatteryOnly": True},
     "batteryBulkV": {"label": "Bulk (absorption) voltage", "group": "Battery voltages", "kind": "volts",
-                     "min": 48.0, "max": 58.4, "cmd": volt_cmd("PCVV")},
+                     "min": 48.0, "max": 58.4, "cmd": volt_cmd("PCVV"), "userBatteryOnly": True},
     "batteryFloatV": {"label": "Float voltage", "group": "Battery voltages", "kind": "volts",
-                      "min": 48.0, "max": 58.4, "cmd": volt_cmd("PBFT")},
+                      "min": 48.0, "max": 58.4, "cmd": volt_cmd("PBFT"), "userBatteryOnly": True},
     **{key: {"label": label, "group": "Options", "kind": "flag",
              "cmd": (lambda c: lambda v: f"{'PE' if v else 'PD'}{c}")(c)}
        for c, (key, label) in FLAG_DEFS.items()},
@@ -490,6 +506,8 @@ def build_setting_cmd(key, value, current):
     if not d:
         raise ValueError("unknown setting")
     kind = d["kind"]
+    if d.get("userBatteryOnly") and current.get("batteryType") != "2":
+        raise ValueError("only adjustable with battery type User-defined (program 05)")
     if kind == "choice":
         v = str(value)
         if v not in d["options"]:

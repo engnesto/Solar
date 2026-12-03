@@ -66,6 +66,8 @@
       .set-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 0.75rem;
                  padding: 0.4rem 0; border-bottom: 1px solid rgba(148, 163, 184, 0.15); font-size: 13px; }
       .set-row .set-label { min-width: 0; flex: 1 1 12rem; }
+      .set-row .set-help { display: block; font-size: 11px; line-height: 1.35; opacity: 0.6; margin-top: 0.1rem; }
+      .set-row.set-off .set-label, .set-row.set-off .set-val { opacity: 0.45; }
       .set-row .set-val { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
       .set-ctl { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; justify-content: flex-end; }
       .set-ctl select, .set-ctl input, #settingsLockBar input {
@@ -2944,7 +2946,7 @@
       // ---------- Inverter settings (RS232 only; changes need the password) ----------
       let settingsView = null; // GET /api/settings
       const settingsRowStatus = {}; // key -> { cls, text } shown under a row after Apply
-      const SET_GROUPS = ["Priorities", "Charging", "Battery voltages", "Options"];
+      const SET_GROUPS = ["Priorities", "Grid & output", "Charging", "Battery voltages", "Options"];
       // Cookies only reach the server when the page comes from it (port 8080)
       const settingsSameOrigin = API === "";
 
@@ -3028,8 +3030,12 @@
                 .filter(([, d]) => d.group === g)
                 .map(([key, d]) => {
                   const st = settingsRowStatus[key];
-                  return `<div class="set-row"><span class="set-label">${esc(d.label)}</span>` +
-                    (unlocked
+                  // Bulk / float / cut-off only take effect with battery type User-defined (program 05)
+                  const off = d.userBatteryOnly && vals.batteryType !== "2";
+                  const help = off ? "Only adjustable with battery type User-defined" : d.help;
+                  return `<div class="set-row${off ? " set-off" : ""}"><span class="set-label">${esc(d.label)}` +
+                    (help ? `<span class="set-help">${esc(help)}</span>` : "") + "</span>" +
+                    (unlocked && !off
                       ? `<span class="set-ctl">${settingControl(key, d, vals[key])}<button class="set-btn set-apply" data-key="${esc(key)}">Apply</button></span>`
                       : `<span class="set-val">${esc(settingText(d, vals[key]))}</span>`) +
                     (st ? `<span class="set-status ${st.cls}">${esc(st.text)}</span>` : "") + "</div>";
@@ -3040,8 +3046,7 @@
         foot.innerHTML = vals
           ? esc([
               `Rated ${vals.ratedVA} VA / ${vals.ratedW} W`,
-              `${vals.batteryRatedV} V battery (${v.batteryTypes[vals.batteryType] || vals.batteryType})`,
-              `grid input range: ${v.inputRanges[vals.inputRange] || vals.inputRange}`,
+              `${vals.batteryRatedV} V battery`,
               v.firmware ? `firmware ${v.firmware}` : null,
               v.readAt ? `read ${new Date(v.readAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : null,
             ].filter(Boolean).join(" · "))
@@ -3155,7 +3160,9 @@
           settingsRowStatus[key] = { cls: "", text: "Already set to that" };
           return renderSettings();
         }
-        const warn = def.kind === "volts"
+        const warn = def.warn
+          ? `\n\n${def.warn}`
+          : def.kind === "volts"
           ? "\n\nWrong battery voltages can damage the battery. Check the values against your battery's datasheet."
           : "";
         if (!confirm(`Change "${def.label}"\nfrom ${settingText(def, old)} to ${settingText(def, value)}?${warn}`)) return;

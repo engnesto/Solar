@@ -3,6 +3,8 @@
 import 'dart:convert';
 import 'dart:ui' show Color;
 
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:http/http.dart' as http;
@@ -25,6 +27,8 @@ class K {
   static const socAlerted = 'socAlerted';
   static const linkAlerted = 'linkAlerted';
   static const notified = 'notified';
+  static const pushOn = 'pushOn'; // the server confirmed it sends this phone instant alerts
+  static const pushInfo = 'pushInfo'; // last registration result, shown in settings
 }
 
 const defaultSocLimit = 30;
@@ -133,6 +137,16 @@ Future<void> initNotifications() async {
   await _notes.initialize(
     settings: const InitializationSettings(android: AndroidInitializationSettings('ic_stat_bolt')),
   );
+  // Create the channel up front: pushes from the server name it, and Android shows them
+  // itself (app closed), so it must exist before the first one arrives.
+  await _notes
+      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+      ?.createNotificationChannel(const AndroidNotificationChannel(
+        'alerts',
+        'Inverter alerts',
+        description: 'Faults, warnings, grid changes and low battery',
+        importance: Importance.high,
+      ));
   _notesReady = true;
 }
 
@@ -162,7 +176,85 @@ Future<void> notify(int id, String title, String body) async {
   );
 }
 
-int _stableId(String s) => s.codeUnits.fold(17, (h, c) => (h * 31 + c) & 0x3fffffff) + 100;
+int stableId(String s) => s.codeUnits.fold(17, (h, c) => (h * 31 + c) & 0x3fffffff) + 100;
+
+// ---------------------------------------------------------------- push (FCM)
+// The server watches the inverter and pushes alerts through Firebase the moment they happen.
+// Android shows them even when the app is closed. The 15-minute check below only raises
+// alerts itself while push isn't working (server has no Firebase key, or can't be reached).
+
+// Uses the classic FCM registration token (getToken/onTokenRefresh): deprecated in
+// firebase_messaging 17 in favour of the new FID register() API, but still supported, and it's
+// what the server's HTTP v1 send (message.token) is documented for.
+// ignore_for_file: deprecated_member_use
+
+bool _fcmReady = false;
+
+Future<void> initPush() async {
+  if (_fcmReady) return;
+  await Firebase.initializeApp(); // config comes from android/app/google-services.json
+  _fcmReady = true;
+}
+
+Map<String, dynamic> alertPrefs(SharedPreferences p) => {
+      'faults': p.getBool(K.alertFaults) ?? true,
+      'warnings': p.getBool(K.alertWarnings) ?? true,
+      'grid': p.getBool(K.alertGrid) ?? true,
+      'link': p.getBool(K.alertLink) ?? true,
+      'soc': p.getInt(K.socLimit) ?? defaultSocLimit,
+    };
+
+Future<Map<String, dynamic>> _post(String base, String path, Map<String, dynamic> body) async {
+  final r = await http
+      .post(Uri.parse('$base$path'), headers: {'Content-Type': 'application/json'}, body: jsonEncode(body))
+      .timeout(const Duration(seconds: 15));
+  if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
+  return (jsonDecode(utf8.decode(r.bodyBytes)) as Map).cast<String, dynamic>();
+}
+
+/// Tell the server this phone's FCM token and alert switches. Safe to call often.
+Future<void> registerPush() async {
+  final p = await SharedPreferences.getInstance();
+  try {
+    await initPush();
+    final token = await FirebaseMessaging.instance.getToken();
+    if (token == null) throw Exception('no FCM token');
+    final j = await _post(baseUrl(p), '/api/push/register', {'token': token, 'prefs': alertPrefs(p), 'name': 'Android'});
+    final on = j['push'] == true;
+    await p.setBool(K.pushOn, on);
+    await p.setString(K.pushInfo, on ? 'On: alerts arrive within seconds' : 'Off: ${j['reason'] ?? 'not set up on the server'}');
+  } catch (e) {
+    // Server unreachable: keep the last known state (it still has our token if it had it before).
+    await p.setString(K.pushInfo, "Couldn't reach the server to register (${e.toString().split('\n').first})");
+  }
+}
+
+/// Ask the server to push a test alert to this phone (the whole path, not just this app).
+Future<String> sendTestPush() async {
+  final p = await SharedPreferences.getInstance();
+  try {
+    await initPush();
+    final token = await FirebaseMessaging.instance.getToken();
+    if (token == null) return 'No FCM token on this phone';
+    final j = await _post(baseUrl(p), '/api/push/test', {'token': token});
+    return j['ok'] == true ? 'Sent by the server. It should pop up in a second or two.' : 'Not sent: ${j['reason']}';
+  } catch (e) {
+    return 'Couldn\'t reach the server: $e';
+  }
+}
+
+/// App open: re-register when the token changes, and show pushes that arrive while
+/// the app is on screen (Android only shows them by itself when the app is in the background).
+Future<void> listenForPushes() async {
+  await initPush();
+  await requestNotificationPermission();
+  FirebaseMessaging.instance.onTokenRefresh.listen((_) => registerPush());
+  FirebaseMessaging.onMessage.listen((m) {
+    final n = m.notification;
+    if (n == null) return;
+    notify(stableId('${m.data['key'] ?? 'push'}'), n.title ?? 'PowerGray', n.body ?? '');
+  });
+}
 
 // ---------------------------------------------------------------- the check
 
@@ -184,6 +276,14 @@ Future<Status?> runCheck() async {
 }
 
 Future<void> checkAlerts(SharedPreferences p, Status s) async {
+  if (p.getBool(K.pushOn) ?? false) {
+    // The server pushes alerts. Just keep our bookmarks current, so that if push ever
+    // stops, this fallback doesn't replay everything that was already pushed.
+    if (s.events.isNotEmpty) await p.setString(K.lastEvent, '${s.events.first['timestamp']}');
+    if (s.gridPresent != null) await p.setBool(K.lastGrid, s.gridPresent!);
+    return;
+  }
+
   // 1. Fault / warning events logged by the server since the last check.
   //    Nothing is missed between checks; they just arrive late.
   final events = s.events;
@@ -213,7 +313,7 @@ Future<void> checkAlerts(SharedPreferences p, Status s) async {
       final t = DateTime.tryParse('${e['timestamp']}')?.toLocal();
       final code = '${e['code'] ?? ''}'.isEmpty ? '' : ' (${e['code']})';
       await notify(
-        _stableId(key),
+        stableId(key),
         kind == 'fault' ? 'Inverter fault$code' : 'Inverter warning$code',
         '${e['text']}${t == null ? '' : ' · ${hhmm(t)}'}',
       );

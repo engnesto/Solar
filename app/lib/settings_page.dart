@@ -20,6 +20,7 @@ class _SettingsPageState extends State<SettingsPage> {
   SharedPreferences? _p;
   final _url = TextEditingController();
   String? _test;
+  String? _pushTest;
 
   @override
   void initState() {
@@ -128,17 +129,40 @@ class _SettingsPageState extends State<SettingsPage> {
                     label: const Text('Send test alert'),
                     onPressed: () async {
                       await requestNotificationPermission();
-                      await notify(9, 'PowerGray test', 'Alerts are working.');
+                      setState(() => _pushTest = 'Sending…');
+                      await registerPush(); // make sure the server has the latest switches
+                      if (p.getBool(K.pushOn) ?? false) {
+                        final r = await sendTestPush();
+                        setState(() => _pushTest = r);
+                      } else {
+                        await notify(9, 'PowerGray test', 'Notifications work (push is off, see below).');
+                        setState(() => _pushTest = 'Shown by the app itself: instant push is off.');
+                      }
                     },
                   ),
                 ]),
               ),
+              if (_pushTest != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                  child: Text(_pushTest!, style: const TextStyle(color: _muted)),
+                ),
+              ListTile(
+                leading: Icon(
+                  (p.getBool(K.pushOn) ?? false) ? Icons.bolt : Icons.schedule,
+                  color: (p.getBool(K.pushOn) ?? false) ? const Color(0xFF4ADE80) : _muted,
+                ),
+                title: const Text('Instant alerts (push)'),
+                subtitle: Text(p.getString(K.pushInfo) ?? 'Not registered yet',
+                    style: const TextStyle(color: _muted)),
+              ),
               const Padding(
-                padding: EdgeInsets.all(16),
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
                 child: Text(
-                  'Android checks in the background about every 15 minutes, so alerts can be up to '
-                  '~15 min late. Events logged by the server between checks are still reported. '
-                  'If alerts stop, set PowerGray\'s battery usage to "Unrestricted" in Android settings.',
+                  'With push on, the server sends alerts the moment the inverter reports them, even when '
+                  'the app is closed. Your switches above are saved on the server when you leave this page. '
+                  'If push is off, Android checks about every 15 minutes instead, so alerts can be late. '
+                  'Don\'t force-stop the app, and allow it to auto-start if your phone asks.',
                   style: TextStyle(color: _muted, fontSize: 13),
                 ),
               ),

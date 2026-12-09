@@ -720,6 +720,7 @@ class Inverter:
         self.ws_known_from = None
         self.active_fault = 0    # last QPGS0 fault code
         self.events = deque(load_events(200), maxlen=200)  # newest first
+        self.on_event = None     # push alerts hook (push.Alerter.on_event)
         # Settings (QPIRI + QFLAG + allowed current lists); RS232 only
         self.settings = None
         self.settings_at = 0.0
@@ -935,6 +936,11 @@ class Inverter:
         with self.lock:
             self.events.appendleft(ev)
         print(f"{ev['timestamp']} {event.upper():5} {kind:7} {code or '--'} {text}")
+        if self.on_event:
+            try:
+                self.on_event(ev)
+            except Exception as e:
+                print("push: event hook failed:", e)
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             path = os.path.join(LOG_DIR, EVENTS_FILE)
@@ -1251,7 +1257,7 @@ def load_events(n):
 # ---------------------------------------------------------------- http
 
 
-def make_handler(inv: Inverter, auth: Auth):
+def make_handler(inv: Inverter, auth: Auth, push=None):
     class H(SimpleHTTPRequestHandler):
         # Don't trust the OS registry (Windows sometimes maps .js to text/plain)
         extensions_map = {**SimpleHTTPRequestHandler.extensions_map,
@@ -1346,6 +1352,27 @@ def make_handler(inv: Inverter, auth: Auth):
                     return self._json({"error": err}, 401, cors=False)
                 return self._json({"ok": True}, cors=False,
                                   cookie=f"pg_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_IDLE}")
+            if p == "/api/push/register":
+                # The app registers its FCM token + its alert switches (re-sent when they change)
+                token = body.get("token")
+                if not isinstance(token, str) or not 20 < len(token) < 1024:
+                    return self._json({"error": "missing token"}, 400, cors=False)
+                if push is None:
+                    return self._json({"push": False, "reason": "push not set up on the server"}, cors=False)
+                push.register(token, body.get("prefs"), body.get("name", ""))
+                return self._json({"push": push.enabled, "reason": push.error}, cors=False)
+            if p == "/api/push/unregister":
+                if push is not None and isinstance(body.get("token"), str):
+                    push.unregister(body["token"])
+                return self._json({"ok": True}, cors=False)
+            if p == "/api/push/test":
+                token = body.get("token")
+                if push is None or not push.enabled:
+                    return self._json({"ok": False, "reason": push.error if push else "push not set up"}, cors=False)
+                if not isinstance(token, str) or push.prefs_of(token) is None:
+                    return self._json({"ok": False, "reason": "this phone isn't registered yet"}, cors=False)
+                push.notify(None, "PowerGray test", "Push alerts are working.", "test", only=token)
+                return self._json({"ok": True}, cors=False)
             if p == "/api/logout":
                 auth.logout(self._token())
                 return self._json({"ok": True}, cors=False,
@@ -1585,6 +1612,8 @@ if __name__ == "__main__":
     ap.add_argument("--http", type=int, default=8080)
     ap.add_argument("--interval", type=float, default=3.0)
     ap.add_argument("--rs232", action="store_true", help="optional hint; cable type is auto-detected")
+    ap.add_argument("--firebase-key", default=os.path.join(os.path.dirname(LOG_DIR), "firebase-key.json"),
+                    help="Firebase service-account key for instant phone alerts (optional)")
     ap.add_argument("--set-password", action="store_true",
                     help="set the password that unlocks inverter settings in the dashboard, then exit")
     a = ap.parse_args()
@@ -1598,11 +1627,20 @@ if __name__ == "__main__":
     load_today_history(inv)
     threading.Thread(target=inv.run, daemon=True).start()
     threading.Thread(target=prune_forever, daemon=True).start()
+    from push import Push, Alerter
+    push = Push(a.firebase_key, os.path.join(os.path.dirname(LOG_DIR), "push-devices.json"))
+    if push.enabled:
+        alerter = Alerter(inv, push)
+        inv.on_event = alerter.on_event
+        threading.Thread(target=alerter.run, daemon=True).start()
+        print(f"Push alerts: on (Firebase project {push.project}, {len(push.devices)} phone(s))")
+    else:
+        print(f"Push alerts: off ({push.error})")
     ThreadingHTTPServer.daemon_threads = True  # open live streams don't block Ctrl+C
     auth = Auth()
     if not auth.password_set:
         print("Settings are locked: no password yet (run with --set-password to create one)")
-    srv = ThreadingHTTPServer(("0.0.0.0", a.http), make_handler(inv, auth))
+    srv = ThreadingHTTPServer(("0.0.0.0", a.http), make_handler(inv, auth, push))
     print(f"PowerGray: reading {a.port} -> open http://localhost:{a.http}")
     print(f"Logs: {LOG_DIR}")
     srv.serve_forever()

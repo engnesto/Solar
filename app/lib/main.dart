@@ -130,6 +130,10 @@ class _DashboardPageState extends State<DashboardPage> {
   Future<void> _boot() async {
     await requestNotificationPermission();
     await _load();
+    try {
+      await listenForPushes();
+    } catch (_) {} // no Firebase: the 15-minute check still raises alerts
+    await registerPush();
     runCheck();
   }
 
@@ -161,6 +165,7 @@ class _DashboardPageState extends State<DashboardPage> {
     await Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsPage()));
     final p = await SharedPreferences.getInstance();
     if (baseUrl(p) != before || _error != null) _load();
+    await registerPush(); // send the (maybe changed) alert switches to the server
     runCheck();
   }
 

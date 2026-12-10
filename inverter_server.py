@@ -41,6 +41,7 @@ LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), 
 # BAND_KEYS get the average plus min/max (the peaks between saves); AVG_KEYS just the average,
 # so energy totals use every reading instead of one snapshot per 30 s.
 BUCKET_S = 30
+STALE_S = 30  # no good reading for this long -> inverter counts as offline (off, unplugged, noise only)
 BAND_KEYS = ("pvPower", "loadPower", "batteryPower", "batteryVoltage")
 AVG_KEYS = ("gridPower", "solarToLoad", "batteryToLoad", "gridToLoad", "apparentPower")
 # Every raw reading since local midnight is kept in memory for the Live chart (~17k a day at ~5 s),
@@ -702,6 +703,7 @@ class Inverter:
         self.qpgs_supported = True
         self.last_pgs, self.last_pgs_at = None, 0.0
         self.latest = None
+        self.latest_at = 0.0     # time of the last good reading
         self.last_raw = ""
         self.last_error = None
         self.ok = self.bad = 0
@@ -787,7 +789,8 @@ class Inverter:
         while True:
             try:
                 with serial.Serial(self.port, 2400, timeout=0.15) as ser:
-                    self.last_error = None
+                    # last_error is cleared by the next good reading, not by reopening the port:
+                    # an inverter that is off or unplugged still lets the port open fine
                     silent = 0
                     while True:
                         raw = self.query(ser, "QPIGS")
@@ -845,6 +848,8 @@ class Inverter:
                                 self.latest = m
                                 self.ok += 1
                                 now = time.time()
+                                self.latest_at = now
+                                self.last_error = None
                                 midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                                 while self.recent and self.recent[0][0] < midnight:
                                     self.recent.popleft()
@@ -995,10 +1000,17 @@ class Inverter:
         except OSError as e:
             print(f"Could not write raw log {path}: {e} (continuing)")
 
+    def connected(self):
+        """True while good readings keep arriving. Call with self.lock held. A switched-off or
+        unplugged inverter often raises no serial error (the port stays open; replies are
+        empty or noise), so the age of the last good reading is what counts."""
+        return (self.latest is not None and self.last_error is None
+                and time.time() - self.latest_at < STALE_S)
+
     def status(self):
         with self.lock:
             return {
-                "connected": self.latest is not None and self.last_error is None,
+                "connected": self.connected(),
                 "port": self.port,
                 "mode": "rs232" if self.rs232 else "rs485-hack",
                 "goodFrames": self.ok,

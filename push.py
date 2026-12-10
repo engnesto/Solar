@@ -19,7 +19,7 @@ FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 DEFAULT_PREFS = {"faults": True, "warnings": True, "grid": True, "link": True, "soc": 30}
 WARNING_REPEAT_S = 30 * 60   # a flapping warning (e.g. Low battery) alerts once per 30 min
 GRID_STABLE_S = 10           # grid must stay changed this long before "Grid lost/back"
-LINK_DOWN_S = 60             # inverter silent this long before "Inverter not responding"
+LINK_DOWN_S = 30             # + STALE_S (30 s) in the server: ~1 min without a good reading -> "Inverter not responding"
 SOC_REARM = 5                # low-battery alert re-arms after SOC climbs this far above the limit
 
 
@@ -191,7 +191,7 @@ class Alerter:
         inv = self.inv
         with inv.lock:
             m = inv.latest
-            connected = m is not None and inv.last_error is None
+            connected = inv.connected()
         now = time.time()
 
         # Inverter link

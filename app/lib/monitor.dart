@@ -139,15 +139,17 @@ Future<void> initNotifications() async {
   );
   // Create the channel up front: pushes from the server name it, and Android shows them
   // itself (app closed), so it must exist before the first one arrives.
-  await _notes
-      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
-      ?.createNotificationChannel(const AndroidNotificationChannel(
-        'alerts',
-        'Inverter alerts',
-        description: 'Faults, warnings, grid changes and low battery',
-        importance: Importance.high,
-      ));
   _notesReady = true;
+  try {
+    await _notes
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+        ?.createNotificationChannel(const AndroidNotificationChannel(
+          'alerts',
+          'Inverter alerts',
+          description: 'Faults, warnings, grid changes and low battery',
+          importance: Importance.high,
+        ));
+  } catch (_) {} // the first notify() creates it anyway
 }
 
 Future<bool> requestNotificationPermission() async {

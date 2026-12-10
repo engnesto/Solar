@@ -9,3 +9,6 @@ deepseek_html_*.html
 # Firebase: the service-account key is a secret
 firebase-key*.json
 *-firebase-adminsdk-*.json
+
+# Firebase app config (per-project; not committed)
+google-services.json

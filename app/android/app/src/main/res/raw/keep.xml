@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release builds strip resources nothing references in code. These are only looked up by
+     name at runtime (flutter_local_notifications, and the "icon" field of FCM pushes), so
+     without this the notification icon vanishes and notifications fail in release builds. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_stat_bolt" />

@@ -128,13 +128,21 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _boot() async {
-    await requestNotificationPermission();
+    // The dashboard first, always: nothing below may keep it from showing.
     await _load();
+    // Then the extras, each on its own, so one failing or hanging can't block the next.
+    await _quietly(requestNotificationPermission);
+    await _quietly(listenForPushes); // no Firebase: the 15-minute check still raises alerts
+    await _quietly(registerPush);
+    _quietly(runCheck);
+  }
+
+  static Future<void> _quietly(Future<Object?> Function() f) async {
     try {
-      await listenForPushes();
-    } catch (_) {} // no Firebase: the 15-minute check still raises alerts
-    await registerPush();
-    runCheck();
+      await f().timeout(const Duration(seconds: 20));
+    } catch (e) {
+      debugPrint('startup step failed: $e');
+    }
   }
 
   Future<void> _load() async {

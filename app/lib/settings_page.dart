@@ -135,7 +135,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         final r = await sendTestPush();
                         setState(() => _pushTest = r);
                       } else {
-                        await notify(9, 'PowerGray test', 'Notifications work (push is off, see below).');
+                        await notify('PowerGray test', 'Notifications work (push is off, see below).');
                         setState(() => _pushTest = 'Shown by the app itself: instant push is off.');
                       }
                     },

@@ -126,7 +126,9 @@ class Push:
                 "android": {
                     "priority": "HIGH" if urgent else "NORMAL",
                     "ttl": "3600s",
-                    "notification": {"channel_id": "alerts", "tag": key, "icon": "ic_stat_bolt",
+                    # No "tag": a tag makes Android replace the last alert with the same key.
+                    # Untagged, each alert stays and Android bundles them under the app.
+                    "notification": {"channel_id": "alerts", "icon": "ic_stat_bolt",
                                      "color": "#FBBF24"},
                 },
             }}

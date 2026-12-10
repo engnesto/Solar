@@ -159,10 +159,19 @@ Future<bool> requestNotificationPermission() async {
   return await android?.requestNotificationsPermission() ?? true;
 }
 
-Future<void> notify(int id, String title, String body) async {
+/// Every alert gets its own id, so a new one never replaces the last: Android keeps them all
+/// and bundles them under PowerGray, like pushes from the server (which carry no tag).
+int _lastId = 0;
+int _newId() {
+  final t = DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
+  _lastId = t > _lastId ? t : _lastId + 1; // two alerts in the same millisecond
+  return _lastId;
+}
+
+Future<void> notify(String title, String body) async {
   await initNotifications();
   await _notes.show(
-    id: id,
+    id: _newId(),
     title: title,
     body: body,
     notificationDetails: const NotificationDetails(
@@ -178,7 +187,6 @@ Future<void> notify(int id, String title, String body) async {
   );
 }
 
-int stableId(String s) => s.codeUnits.fold(17, (h, c) => (h * 31 + c) & 0x3fffffff) + 100;
 
 // ---------------------------------------------------------------- push (FCM)
 // The server watches the inverter and pushes alerts through Firebase the moment they happen.
@@ -254,7 +262,7 @@ Future<void> listenForPushes() async {
   FirebaseMessaging.onMessage.listen((m) {
     final n = m.notification;
     if (n == null) return;
-    notify(stableId('${m.data['key'] ?? 'push'}'), n.title ?? 'PowerGray', n.body ?? '');
+    notify(n.title ?? 'PowerGray', n.body ?? '');
   });
 }
 
@@ -315,7 +323,6 @@ Future<void> checkAlerts(SharedPreferences p, Status s) async {
       final t = DateTime.tryParse('${e['timestamp']}')?.toLocal();
       final code = '${e['code'] ?? ''}'.isEmpty ? '' : ' (${e['code']})';
       await notify(
-        stableId(key),
         kind == 'fault' ? 'Inverter fault$code' : 'Inverter warning$code',
         '${e['text']}${t == null ? '' : ' · ${hhmm(t)}'}',
       );
@@ -327,7 +334,7 @@ Future<void> checkAlerts(SharedPreferences p, Status s) async {
   // 2. Inverter link (server is up but the inverter isn't answering).
   if (!s.connected) {
     if ((p.getBool(K.alertLink) ?? true) && !(p.getBool(K.linkAlerted) ?? false)) {
-      await notify(3, 'Inverter not responding', 'The server can\'t read the inverter. Check the cable.');
+      await notify('Inverter not responding', 'The server can\'t read the inverter. Check the cable.');
     }
     await p.setBool(K.linkAlerted, true);
     return; // the numbers below are stale
@@ -340,7 +347,6 @@ Future<void> checkAlerts(SharedPreferences p, Status s) async {
     final prev = p.getBool(K.lastGrid);
     if (prev != null && prev != g && (p.getBool(K.alertGrid) ?? true)) {
       await notify(
-        2,
         g ? 'Grid is back' : 'Grid lost',
         g ? 'Utility power restored.' : 'Running on battery/solar. Load ${watts(s.load)}, battery ${s.soc ?? '--'}%.',
       );
@@ -354,7 +360,7 @@ Future<void> checkAlerts(SharedPreferences p, Status s) async {
   if (limit > 0 && soc != null) {
     final alerted = p.getBool(K.socAlerted) ?? false;
     if (soc <= limit && !alerted) {
-      await notify(1, 'Battery low: $soc%', 'Below your $limit% alert. Load ${watts(s.load)}, solar ${watts(s.pv)}.');
+      await notify('Battery low: $soc%', 'Below your $limit% alert. Load ${watts(s.load)}, solar ${watts(s.pv)}.');
       await p.setBool(K.socAlerted, true);
     } else if (soc >= limit + 5 && alerted) {
       await p.setBool(K.socAlerted, false);

@@ -95,7 +95,8 @@
       #settingsGroups > section { break-inside: avoid; margin-bottom: 1rem; }
       #settingsGroups > .set-note { column-span: all; margin-bottom: 1rem; }
       @media (min-width: 1024px) { #settingsGroups { columns: 2; column-gap: 2rem; } }
-      .week-nav { min-width: 1.9rem; height: 1.9rem; border-radius: 0.45rem; border: 1px solid rgba(148, 163, 184, 0.35); opacity: 0.85; }
+      .week-nav { min-width: 1.9rem; height: 1.9rem; border-radius: 0.45rem; border: 1px solid rgba(148, 163, 184, 0.35); opacity: 0.85;
+                  flex-shrink: 0; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; }
       .week-nav:hover:not(:disabled) { opacity: 1; }
       .week-nav:disabled { opacity: 0.3; cursor: default; }
       html[data-theme^="eco"] .week-nav { border-color: var(--ink); }
@@ -139,7 +140,7 @@
       .peak-chip .peak-lbl { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.65; }
       .peak-chip .peak-time { opacity: 0.65; }
       /* Pan / zoom chart */
-      #chartBox.zoomable { cursor: grab; touch-action: pan-y; }
+      #chartBox.zoomable { cursor: grab; touch-action: pan-y; -webkit-touch-callout: none; -webkit-user-select: none; }
       #chartBox.zoomable.dragging { cursor: grabbing; }
       .glow-green {
         text-shadow: 0 0 4px #2ecc71;
@@ -428,7 +429,7 @@
             >
               Home
             </h1>
-            <p class="text-xs text-gray-400">
+            <p class="text-[10px] sm:text-xs text-gray-400 whitespace-nowrap">
               MPS 5KVA-60 · Hybrid Inverter Monitoring
             </p>
           </div>
@@ -1599,7 +1600,8 @@
         <div id="chartPeak" class="hidden flex flex-wrap gap-2 -mt-1"
              title="Highest single reading in the visible time range (the lines are averages; the shaded band shows each period's low–high)"></div>
         <div class="relative">
-          <!-- Today / picked day: wheel or pinch zooms the time axis, drag pans, double-click resets -->
+          <!-- Today / picked day: wheel or pinch zooms the time axis, drag pans (touch: with a glide),
+               touch-and-hold scrubs the values, double-click resets -->
           <div id="chartBox" class="relative h-60 sm:h-72 select-none">
             <canvas id="powerChartCanvas" aria-label="Power trend chart"></canvas>
           </div>
@@ -1612,16 +1614,22 @@
         <p id="chartHint" class="text-[11px] text-gray-500 -mt-2">
           Scroll or pinch to zoom · drag to pan · double-click to reset
         </p>
+        <script>
+          // Phones: hold to read values (a plain drag pans)
+          if (matchMedia("(pointer: coarse)").matches)
+            document.getElementById("chartHint").textContent =
+              "Drag to pan · hold to read values · pinch to zoom · double-tap to reset";
+        </script>
       </div>
 
       <!-- Weekly Summary Table -->
       <div id="weeklySummaryContainer" class="glass-card rounded-xl p-4 sm:p-5">
         <div class="flex items-center gap-2">
           <i class="fas fa-calendar-week text-emerald-400"></i>
-          <h3 class="font-semibold">Weekly Summary</h3>
+          <h3 class="font-semibold whitespace-nowrap">Weekly Summary</h3>
           <span
             id="weekTotalSpan"
-            class="ml-auto text-xs bg-emerald-900/40 px-2 py-1 rounded-full"
+            class="ml-auto text-[11px] sm:text-xs bg-emerald-900/40 px-2 py-1 rounded-full whitespace-nowrap"
             >-- kWh total solar</span
           >
         </div>
@@ -1630,7 +1638,7 @@
           <button id="weekPrev" class="week-nav" type="button" aria-label="Previous 7 days" title="Previous 7 days">
             <i class="fas fa-chevron-left"></i>
           </button>
-          <span id="weekRange" class="font-medium tabular-nums text-center min-w-[9.5rem]"></span>
+          <span id="weekRange" class="font-medium tabular-nums text-center flex-1 sm:flex-none sm:min-w-[9.5rem] min-w-0 whitespace-nowrap"></span>
           <button id="weekNext" class="week-nav" type="button" aria-label="Next 7 days" title="Next 7 days">
             <i class="fas fa-chevron-right"></i>
           </button>
@@ -2230,7 +2238,7 @@
           ];
         return currentTimeRange !== "week"
           ? [
-              [SRC.battery, "Battery (+ charging, − discharging)", (p) => p.batteryPower || 0, null, null, "batteryPower"],
+              [SRC.battery, "Battery", (p) => p.batteryPower || 0, null, null, "batteryPower"],
               [SRC.grid, "Grid", (p) => Math.max(0, p.gridPower || 0)],
               [SRC.home, "Load", (p) => p.loadPower || 0, null, LOAD_STYLE],
             ]
@@ -2266,6 +2274,27 @@
           ctx.globalAlpha = 0.6;
           ctx.lineWidth = 1;
           ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+          ctx.restore();
+        },
+      };
+
+      // Battery line: faint "▲ charging" at the top, "▼ discharging" at the bottom, when it crosses zero
+      // (the far ends, away from the lines that hug zero; right side: the "Now" button sits top-left)
+      const battZoneLabels = {
+        id: "battZoneLabels",
+        beforeDatasetsDraw(chart) {
+          if (!chart.data.datasets.some((d) => d.signed)) return;
+          const y = chart.scales.y, ca = chart.chartArea;
+          if (!(y.min < 0 && y.max > 0)) return;
+          const zy = y.getPixelForValue(0), ctx = chart.ctx;
+          ctx.save();
+          ctx.font = "10px system-ui, sans-serif";
+          ctx.fillStyle = chartTheme().muted;
+          ctx.globalAlpha = 0.75;
+          ctx.textAlign = "right";
+          const x = ca.right - 4;
+          if (zy - ca.top > 24) { ctx.textBaseline = "top"; ctx.fillText("▲ charging", x, ca.top + 3); }
+          if (ca.bottom - zy > 24) { ctx.textBaseline = "bottom"; ctx.fillText("▼ discharging", x, ca.bottom - 3); }
           ctx.restore();
         },
       };
@@ -2361,37 +2390,136 @@
         setView(anchor - span * frac, span);
         redrawView();
       }
-      function panBy(px) {
+      // Move the view by px screen pixels (positive = drag right = earlier times); false at an edge
+      function panBy(px, draw = true) {
         const [a, b] = viewRange(), ca = chartInstance.chartArea;
         setView(a - (px / (ca.right - ca.left)) * (b - a), b - a);
-        redrawView();
+        if (draw) redrawView();
+        const [a2] = viewRange();
+        return Math.abs(a2 - a) > 1e-9 && !(px < 0 && view.follow); // stopped by the day start, or back at "now"
       }
+      // Touch scrub: tooltip + crosshair under the finger (Chart.js itself only listens to the mouse here)
+      function scrubAt(clientX) {
+        const c = chartInstance;
+        if (!c) return;
+        const r = c.canvas.getBoundingClientRect(), ca = c.chartArea;
+        const x = clamp(clientX - r.left, ca.left, ca.right), y = (ca.top + ca.bottom) / 2;
+        // ("native" marks x/y as chart coordinates, not a browser event)
+        const els = c.getElementsAtEventForMode({ x, y, type: "mousemove", native: null }, "index", { intersect: false }, false)
+          .map(({ datasetIndex, index }) => ({ datasetIndex, index }));
+        c.setActiveElements(els);
+        c.tooltip.setActiveElements(els, { x, y });
+        c.update("none");
+      }
+      function scrubEnd() {
+        const c = chartInstance;
+        if (!c || !c.tooltip.getActiveElements().length) return;
+        c.setActiveElements([]);
+        c.tooltip.setActiveElements([], { x: 0, y: 0 });
+        c.update("none");
+      }
+      // Touch only: drop the browser's copies of a tap as mouse events (they'd pin a tooltip)
+      let lastTouchAt = 0;
+      const ignoreCompatMouse = {
+        id: "ignoreCompatMouse",
+        beforeEvent: (chart, args) =>
+          !(zoomable() && Date.now() - lastTouchAt < 800 && args.event.native?.type?.startsWith("mouse")),
+      };
       (function setupGestures() {
         const box = document.getElementById("chartBox");
+        const HOLD_MS = 250, SLOP = 8; // hold this long, moving less than SLOP px, to scrub
         const ptrs = new Map(); // active pointers: id -> clientX
         let pinch = null; // { dist, mid }
+        let mode = null; // touch: "wait" (undecided) | "pan" | "scrub" | "pinch"; mouse: "pan"
+        let startX = 0, startY = 0, holdTimer = 0;
+        let samples = []; // recent { t, x } while panning, for the release speed
+        let fling = 0; // rAF id of a running glide
+        const stopFling = () => { if (fling) cancelAnimationFrame(fling); fling = 0; };
+        // Glide after a touch release: speed decays smoothly (time constant TAU), frame-rate independent
+        function startFling(v) {
+          const TAU = 325, MAX_V = 4; // ms; px/ms
+          v = clamp(v, -MAX_V, MAX_V);
+          let last = performance.now();
+          const step = (now) => {
+            const dt = Math.min(now - last, 50);
+            last = now;
+            if (!chartInstance || !zoomable()) return (fling = 0);
+            const moved = panBy(v * dt, false);
+            applyView();
+            chartInstance.update("none");
+            v *= Math.exp(-dt / TAU);
+            if (!moved || Math.abs(v) < 0.02) {
+              fling = 0;
+              renderPeak(tabSeries(), visiblePoints(chartPoints()));
+              return;
+            }
+            fling = requestAnimationFrame(step);
+          };
+          fling = requestAnimationFrame(step);
+        }
+        function releaseSpeed() {
+          const now = performance.now();
+          const recent = samples.filter((s) => now - s.t <= 80);
+          if (recent.length < 2 || now - recent[recent.length - 1].t > 50) return 0; // finger had stopped
+          const a = recent[0], b = recent[recent.length - 1];
+          return b.t > a.t ? (b.x - a.x) / (b.t - a.t) : 0;
+        }
+        const clearHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+
         box.addEventListener("wheel", (e) => {
           if (!chartInstance || !zoomable()) return;
           e.preventDefault();
+          stopFling();
           if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return panBy(-e.deltaX); // sideways trackpad swipe
           const dy = e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY; // lines -> pixels
           zoomAt(Math.exp(clamp(dy, -200, 200) * 0.002), plotFrac(e.clientX));
         }, { passive: false });
         box.addEventListener("pointerdown", (e) => {
-          if (!chartInstance || !zoomable() || (e.pointerType === "mouse" && e.button !== 0)) return;
+          const touch = e.pointerType !== "mouse";
+          if (touch) lastTouchAt = Date.now();
+          if (!chartInstance || !zoomable() || (!touch && e.button !== 0)) return;
+          stopFling(); // a touch catches a gliding chart
           ptrs.set(e.pointerId, e.clientX);
           box.setPointerCapture(e.pointerId);
           box.classList.add("dragging");
-          if (ptrs.size === 2) {
+          if (ptrs.size === 1) {
+            samples = [{ t: performance.now(), x: e.clientX }];
+            if (!touch) { mode = "pan"; return; }
+            mode = "wait";
+            startX = e.clientX;
+            startY = e.clientY;
+            holdTimer = setTimeout(() => {
+              holdTimer = 0;
+              if (mode !== "wait") return;
+              mode = "scrub";
+              navigator.vibrate?.(8);
+              scrubAt(ptrs.values().next().value);
+            }, HOLD_MS);
+          } else if (ptrs.size === 2) {
+            clearHold();
+            if (mode === "scrub") scrubEnd();
+            mode = "pinch";
             const [x1, x2] = [...ptrs.values()];
             pinch = { dist: Math.abs(x2 - x1) || 1, mid: (x1 + x2) / 2 };
           }
         });
         box.addEventListener("pointermove", (e) => {
           if (!ptrs.has(e.pointerId) || !chartInstance) return;
+          if (e.pointerType !== "mouse") lastTouchAt = Date.now();
           const prev = ptrs.get(e.pointerId);
           ptrs.set(e.pointerId, e.clientX);
-          if (ptrs.size === 1) return panBy(e.clientX - prev);
+          if (mode === "wait") {
+            if (Math.hypot(e.clientX - startX, e.clientY - startY) < SLOP) return;
+            clearHold();
+            mode = "pan"; // moved before the hold: it's a drag
+            return panBy(e.clientX - startX);
+          }
+          if (mode === "scrub") return scrubAt(e.clientX);
+          if (mode === "pan" && ptrs.size === 1) {
+            samples.push({ t: performance.now(), x: e.clientX });
+            if (samples.length > 20) samples.shift();
+            return panBy(e.clientX - prev);
+          }
           if (ptrs.size === 2 && pinch) {
             const [x1, x2] = [...ptrs.values()];
             const dist = Math.abs(x2 - x1) || 1, mid = (x1 + x2) / 2;
@@ -2401,18 +2529,39 @@
           }
         });
         const up = (e) => {
+          if (!ptrs.has(e.pointerId)) return;
+          const touch = e.pointerType !== "mouse";
+          if (touch) lastTouchAt = Date.now();
           ptrs.delete(e.pointerId);
           if (ptrs.size < 2) pinch = null;
-          if (!ptrs.size) box.classList.remove("dragging");
+          if (ptrs.size) {
+            // pinch -> one finger left: keep panning from where it is (speed measured afresh)
+            if (mode === "pinch") { mode = "pan"; samples = []; }
+            return;
+          }
+          box.classList.remove("dragging");
+          clearHold();
+          if (mode === "scrub") scrubEnd();
+          else if (mode === "pan" && touch && e.type === "pointerup") {
+            const v = releaseSpeed();
+            if (Math.abs(v) > 0.15) startFling(v); // a slow release just stops
+          }
+          mode = null;
         };
         box.addEventListener("pointerup", up);
         box.addEventListener("pointercancel", up); // e.g. the page took over a vertical swipe
+        // While scrubbing the page must not scroll (the finger may drift up or down)
+        box.addEventListener("touchmove", (e) => { if (mode === "scrub" && e.cancelable) e.preventDefault(); },
+                             { passive: false });
+        box.addEventListener("contextmenu", (e) => { if (zoomable() && Date.now() - lastTouchAt < 1500) e.preventDefault(); });
         box.addEventListener("dblclick", () => {
           if (!zoomable()) return;
+          stopFling();
           resetView();
           redrawView();
         });
         document.getElementById("chartNowBtn").onclick = () => {
+          stopFling();
           resetView();
           redrawView();
         };
@@ -2487,6 +2636,7 @@
             pointHoverRadius: 4,
             pointHitRadius: 8,
             order: 0,
+            signed: today && key === "batteryPower", // + charging / − discharging: tooltip says it in words
           };
         });
         datasets.push(...bands); // after the lines, so the lines keep their indexes for live updates
@@ -2529,11 +2679,13 @@
           config: {
             type: "line",
             data: { labels: today ? undefined : days.map((d) => d.label), datasets },
-            plugins: [crosshair],
+            plugins: [crosshair, ignoreCompatMouse, battZoneLabels],
             options: {
               responsive: true,
               maintainAspectRatio: false,
               animation: false, // no redraw animation: less GPU/CPU work on every update
+              // Today / picked day: touch is ours (drag pans, hold scrubs); Chart.js only follows the mouse
+              ...(today ? { events: ["mousemove", "mouseout", "click"] } : {}),
               interaction: { mode: "index", intersect: false },
               layout: { padding: { top: 6 } },
               plugins: {
@@ -2546,10 +2698,20 @@
                       : today ? `${hourLabel(items[0].parsed.x)}${bm > 1 ? ` · ${bm} min avg` : ""}`
                       : items[0].label,
                     label: (it) => {
-                      if (!today) return ` ${it.dataset.label}: ${fmtKwh(it.parsed.y)} kWh`;
+                      if (!today) return ` ${it.dataset.label}: ${it.parsed.y == null ? "-- (not recorded)" : `${fmtKwh(it.parsed.y)} kWh`}`;
                       const d = it.raw;
                       const range = d && d.hi != null && Math.round(d.hi) !== Math.round(d.lo)
                         ? `  (${fmtW(d.lo)} – ${fmtW(d.hi)})` : "";
+                      if (it.dataset.signed) {
+                        // Battery: say what it's doing instead of a +/− sign
+                        const y = it.parsed.y;
+                        if (Math.abs(y) < 1) return ` ${it.dataset.label}: idle`;
+                        // low–high only when the whole period was on the same side (else it mixes both)
+                        const same = range && d.lo * d.hi > 0;
+                        const [l, h] = same ? [Math.abs(d.lo), Math.abs(d.hi)].sort((p, q) => p - q) : [];
+                        return ` ${it.dataset.label}: ${y > 0 ? "charging" : "discharging"} ${fmtW(Math.abs(y))}` +
+                          (same ? `  (${fmtW(l)} – ${fmtW(h)})` : "");
+                      }
                       return ` ${it.dataset.label}: ${fmtW(it.parsed.y)}${range}`;
                     },
                   },
@@ -2636,11 +2798,30 @@
             if (currentTimeRange === "week") renderChart();
             return;
           }
+          // All 7 days of the page: a day the server has no log for (it wasn't running) shows "--"
+          // (days before the first log ever, or after today, are left out)
+          if (weekPage) {
+            const have = new Map(days.map((d) => [d.date, d]));
+            const all = [];
+            for (let i = 6; i >= 0; i--) {
+              const date = addDays(weekPage.end, -i);
+              if (date > weekPage.today || (weekPage.oldest && date < weekPage.oldest)) continue;
+              const dt = new Date(date + "T12:00");
+              all.push(have.get(date) || {
+                date, missing: true,
+                day: `${dt.toLocaleDateString("en-GB", { weekday: "short" })} ${String(dt.getDate()).padStart(2, "0")} ${dt.toLocaleDateString("en-GB", { month: "short" })}`,
+                solar: null, load: null, solarToLoad: null, battToLoad: null, gridToLoad: null,
+              });
+            }
+            days.splice(0, days.length, ...all);
+          }
           liveDays = days;
           if (currentTimeRange === "week") renderChart();
           let total = 0;
           tbody.innerHTML = days
             .map((d) => {
+              if (d.missing)
+                return `<tr class="border-b border-gray-800 opacity-50" title="${d.day}: not recorded (the server wasn't running)"><td class="py-2"><i class="fas fa-minus mr-1 opacity-60"></i>${d.day.split(" ").slice(0, 2).join(" ")}</td>${'<td class="text-right">--</td>'.repeat(5)}</tr>`;
               total += d.solar;
               const sel = currentTimeRange === "day" && pickedDay?.date === d.date;
               return `<tr class="day-row border-b border-gray-800${sel ? " day-row-sel" : ""}" data-date="${d.date}" data-label="${d.day}" tabindex="0" title="${d.day}: show this day in Power Trends"><td class="py-2"><i class="fas fa-chart-line text-emerald-400/60 mr-1"></i>${d.day.split(" ").slice(0, 2).join(" ")}</td><td class="text-right">${d.solar.toFixed(2)}</td><td class="text-right">${d.load.toFixed(2)}</td><td class="text-right">${d.solarToLoad.toFixed(2)}</td><td class="text-right">${d.battToLoad.toFixed(2)}</td><td class="text-right">${d.gridToLoad.toFixed(2)}</td></tr>`;
@@ -2706,9 +2887,13 @@
           time: ts.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         };
       }
-      function setLiveStatus(ok, msg) {
+      // The Live button already says "Live": the pill only shows the state
+      let liveDown = false; // no fresh data: the 1 s age ticker leaves the pill alone
+      function setLiveStatus(ok, msg, pill = ok ? "Receiving" : "No data") {
+        liveDown = !ok;
         document.getElementById("serialStatusMsg").innerHTML = msg;
-        document.getElementById("statusText").innerText = ok ? "Live" : "Live (no data)";
+        document.getElementById("serialStatusMsg").title = "";
+        document.getElementById("statusText").innerText = pill;
         document.getElementById("statusLed").className = ok
           ? "w-2 h-2 rounded-full bg-green-500"
           : "w-2 h-2 rounded-full bg-red-500";
@@ -2750,7 +2935,8 @@
       function handleStatus(st) {
         document.getElementById("serialErrorMsg").classList.add("hidden");
         if (!st.metrics) {
-          setLiveStatus(false, `⏳ Bridge up, waiting for inverter on ${st.port}… ${st.error || ""}`);
+          setLiveStatus(false, "⏳ Bridge up, waiting for inverter…");
+          document.getElementById("serialStatusMsg").title = [st.port, st.error].filter(Boolean).join(" · "); // details on hover
           setDiagramOffline(true);
           return;
         }
@@ -2763,12 +2949,12 @@
         // Short status on the button row; the full details stay in the hover tooltip
         setLiveStatus(
           !st.error,
-          st.error
-            ? `<i class="fas fa-exclamation-circle text-red-400"></i> <span class="text-red-400">${st.error}</span>`
-            : `<i class="fas fa-check-circle text-green-500"></i> Serial connected`,
+          st.error ? "⏳ Bridge up, waiting for inverter…" : `<i class="fas fa-check-circle text-green-500"></i> Serial connected`,
         );
+        tickAge(); // pill: "Updated 0s ago" right away (not a flash of "Receiving")
+        // Details (port, the inverter error, frame counts) on hover
         document.getElementById("serialStatusMsg").title =
-          `${st.port} · ${st.mode} · frames ok ${st.goodFrames} / bad ${st.badFrames}` +
+          [st.port, st.error, st.mode, `frames ok ${st.goodFrames} / bad ${st.badFrames}`].filter(Boolean).join(" · ") +
           (m.gridVoltageEstimated ? " · grid V ≈ output V" : "");
         // Newest 30 s candle (average + low/high of every reading in it)
         const c = st.candle;
@@ -2788,7 +2974,7 @@
       }
 
       function showBridgeDown() {
-        setLiveStatus(false, '<i class="fas fa-times-circle text-red-500"></i> Bridge not reachable – retrying…');
+        setLiveStatus(false, '<i class="fas fa-times-circle text-red-500"></i> Bridge not reachable – retrying…', "Bridge offline");
         const err = document.getElementById("serialErrorMsg");
         err.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Start it with: <code>python inverter_server.py</code> then open http://localhost:8080';
         err.classList.remove("hidden");
@@ -2797,10 +2983,10 @@
 
       // "updated Xs ago" ticker, so you can see it's live
       function tickAge() {
-        if (document.hidden || currentMode !== "serial" || !lastDataAt) return;
+        if (document.hidden || currentMode !== "serial" || !lastDataAt || liveDown) return;
         const s = Math.max(0, Math.round((Date.now() - lastDataAt) / 1000));
         const stale = s > 20;
-        document.getElementById("statusText").innerText = stale ? `Stale · ${s}s ago` : `Live · ${s}s ago`;
+        document.getElementById("statusText").innerText = stale ? `Stale · ${s}s ago` : `Updated ${s}s ago`;
         document.getElementById("statusLed").className = stale
           ? "w-2 h-2 rounded-full bg-amber-500"
           : "w-2 h-2 rounded-full bg-green-500";
@@ -2966,12 +3152,14 @@
           document.getElementById("statusText").innerText = "Demo Mode";
           document.getElementById("statusLed").className =
             "w-2 h-2 rounded-full bg-gray-500";
+          document.getElementById("connectionStatusBadge").classList.add("hidden"); // the Demo button says it
           startDemoRealtime();
           renderChart();
           updateWeeklySummary();
         } else {
           document.getElementById("serialPanel").classList.remove("hidden");
-          document.getElementById("statusText").innerText = "Live (connecting)";
+          document.getElementById("connectionStatusBadge").classList.remove("hidden");
+          document.getElementById("statusText").innerText = "Connecting…";
           if (demoInterval) clearInterval(demoInterval);
           clearFigures();
           serialHistory = [];
@@ -2997,14 +3185,32 @@
         setMode("serial");
         loadSettings();
       };
+      // Reconnect: spinning icon + "Reconnecting…" while it works (at least 0.6 s, so a press is seen),
+      // then a short ✓ (Eco themes: no spin, the text alone shows it)
       document.getElementById("serialConnectBtn").onclick = async () => {
+        const btn = document.getElementById("serialConnectBtn");
+        if (btn.disabled) return;
+        const idle = '<i class="fas fa-sync mr-1"></i> Reconnect';
+        btn.disabled = true;
+        btn.classList.add("opacity-80", "cursor-wait");
+        btn.innerHTML = '<i class="fas fa-sync fa-spin mr-1"></i> Reconnecting…';
+        let ok = true;
         try {
-          await connectSerial();
+          await Promise.all([connectSerial(), new Promise((r) => setTimeout(r, 600))]);
         } catch (e) {
+          ok = false;
           document.getElementById("serialErrorMsg").innerHTML =
             `<i class="fas fa-exclamation-triangle"></i> ${e.message}`;
           document.getElementById("serialErrorMsg").classList.remove("hidden");
         }
+        btn.classList.remove("cursor-wait");
+        if (ok) {
+          btn.innerHTML = '<i class="fas fa-check mr-1"></i> Reconnected';
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+        btn.innerHTML = idle;
+        btn.disabled = false;
+        btn.classList.remove("opacity-80");
       };
       document.getElementById("serialRawMonitorBtn").onclick = () => {
         document.getElementById("rawMonitorPanel").classList.toggle("hidden");

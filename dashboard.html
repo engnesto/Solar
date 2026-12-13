@@ -1606,7 +1606,7 @@
             <canvas id="powerChartCanvas" aria-label="Power trend chart"></canvas>
           </div>
           <button id="chartNowBtn" type="button" class="tf-btn active-tab hidden absolute top-1 left-1 z-10"
-                  title="Back to the latest reading (or double-click the chart)">Now <i class="fas fa-arrow-right"></i></button>
+                  title="Go to the latest reading (keeps your zoom; double-click / double-tap the chart to reset it)">Latest <i class="fas fa-arrow-right"></i></button>
           <div id="chartEmpty" class="hidden absolute inset-0 flex items-center justify-center text-sm text-gray-500">
             waiting for data…
           </div>
@@ -2099,6 +2099,7 @@
       // Timeframe: "live" (raw readings, last 15 min) or the candle size in minutes
       let currentTf = "15";
       try { currentTf = localStorage.getItem("pg-tf") || "15"; } catch (e) {}
+      if (!["live", "1", "5", "15", "60"].includes(currentTf)) currentTf = "15"; // e.g. "undefined" saved by an old bug
       let recentPoints = []; // every raw reading of today: { ts (ms), h (hour of day), ...values }
       function pushRecent(m) {
         const t = new Date(m.timestamp), ts = t.getTime();
@@ -2279,7 +2280,7 @@
       };
 
       // Battery line: faint "▲ charging" at the top, "▼ discharging" at the bottom, when it crosses zero
-      // (the far ends, away from the lines that hug zero; right side: the "Now" button sits top-left)
+      // (the far ends, away from the lines that hug zero; right side: the "Latest" button sits top-left)
       const battZoneLabels = {
         id: "battZoneLabels",
         beforeDatasetsDraw(chart) {
@@ -2356,7 +2357,23 @@
         });
         chart.options.scales.y.suggestedMin = lo;
         chart.options.scales.y.suggestedMax = hi > -Infinity ? hi : undefined;
-        document.getElementById("chartNowBtn").classList.toggle("hidden", view.follow);
+        // "Latest" button: only while the last reading is off-screen
+        const last = lastDataHour(chart), eps = (b - a) * 0.005;
+        const inView = last != null && last >= a - eps && last <= b + eps;
+        const ahead = last != null && last > b && view.follow; // demo data runs past the clock
+        document.getElementById("chartNowBtn").classList.toggle("hidden", last == null || inView || ahead);
+      }
+      // Hour of the last drawn reading (from the chart's own lines, so it matches what's on screen)
+      function lastDataHour(chart = chartInstance) {
+        let last = null;
+        chart?.data.datasets.forEach((ds) => {
+          if (ds.band) return;
+          for (let i = ds.data.length - 1; i >= 0; i--) {
+            const p = ds.data[i];
+            if (p && p.y != null && typeof p.x === "number") { if (last == null || p.x > last) last = p.x; break; }
+          }
+        });
+        return last;
       }
       function chartPoints() {
         if (isLiveTf()) return currentTimeRange === "day" ? pickedDay.raw : recentPoints;
@@ -2560,10 +2577,36 @@
           resetView();
           redrawView();
         });
+        // "Latest": slide to the newest reading, keeping the zoom. Data still coming in -> follow it
+        // again; readings stopped (server off, a past day) -> park on the last one, not an empty gap.
         document.getElementById("chartNowBtn").onclick = () => {
           stopFling();
-          resetView();
-          redrawView();
+          const last = lastDataHour();
+          if (!chartInstance || last == null) return;
+          const [a0, b0] = viewRange(), span = b0 - a0;
+          const fresh = currentTimeRange === "today" && clockHour() - last < (isLiveTf() ? 2 : 2 * tfMinutes()) / 60; // within ~2 candles of the clock
+          setView(last + span * 0.04 - span, span); // clamped to the day
+          const [aT] = viewRange();
+          const finish = () => {
+            if (fresh) view.follow = true;
+            redrawView();
+          };
+          setView(a0, span); // back to the start: glide from here
+          if (currentTheme().startsWith("eco") || Math.abs(aT - a0) < 1e-6) {
+            setView(aT, span);
+            return finish();
+          }
+          const t0 = performance.now(), DUR = 420;
+          const step = (now) => {
+            const k = Math.min(1, (now - t0) / DUR), ease = 1 - Math.pow(1 - k, 3); // ease-out
+            setView(a0 + (aT - a0) * ease, span);
+            if (!chartInstance) return (fling = 0);
+            applyView();
+            chartInstance.update("none");
+            if (k < 1) fling = requestAnimationFrame(step);
+            else { fling = 0; finish(); }
+          };
+          fling = requestAnimationFrame(step);
         };
       })();
 
@@ -2751,7 +2794,7 @@
         if (empty) return;
         const ctx = document.getElementById("powerChartCanvas").getContext("2d");
         chartInstance = new Chart(ctx, config);
-        applyView(); // now that the plot width is known: tick spacing + "Now" button
+        applyView(); // now that the plot width is known: tick spacing + "Latest" button
         chartInstance.update("none");
       }
 
@@ -3572,7 +3615,8 @@
           openDay(tr.dataset.date, tr.dataset.label);
         }
       });
-      document.querySelectorAll(".tf-btn").forEach((btn) => {
+      // Only the timeframe bar's buttons (the chart's "Latest" button shares the tf-btn look)
+      document.querySelectorAll("#tfBar .tf-btn[data-tf]").forEach((btn) => {
         btn.onclick = () => {
           currentTf = btn.dataset.tf;
           try { localStorage.setItem("pg-tf", currentTf); } catch (e) {}
